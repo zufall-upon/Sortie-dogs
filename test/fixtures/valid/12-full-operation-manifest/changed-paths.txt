@@ -1,2 +1,0 @@
-src/worker.ts
-test/worker.test.ts
