@@ -120,7 +120,7 @@ export interface OperatorRepairValidationRetrySource {
   readonly repairFingerprint: string;
   readonly binding: OperatorRepairValidationRetryBinding;
 }
-const OPERATOR_TASK_REFERENCE = "SORTIE_OPERATOR_TASK_REF";
+export const OPERATOR_TASK_REFERENCE = "SORTIE_OPERATOR_TASK_REF";
 const OPERATOR_DELEGATE_TASK_REFERENCE = "SORTIE_OPERATOR_DELEGATE_REF";
 const REPAIR_VALIDATION_STALE_PROOF_DECISION = "operator-contract-repair-validation-incomplete:operator-recovery-proof-unavailable-or-stale";
 const PROCESS_REPLACEMENT_DECISION = "operator-process-remediation-replacement-required";
@@ -2242,8 +2242,8 @@ export class OperatorRuntime {
       const state = await this.required(root);
       const unit = state.units.find(candidate => candidate.unit.id === unitID);
       if (state.runID !== runID || state.phase !== "awaiting-decision" || state.units.some(candidate => candidate.status === "running") ||
-          !unit || unit.status !== "failed" || unit.resultClass !== "acceptance" || !unit.failure ||
-          unit.failure.outcome !== "fail" || unit.normalRemediationUsed || unit.terminalRescue ||
+          !unit || unit.status !== "failed" || !(unit.resultClass === "process-defect" ||
+            unit.resultClass === "acceptance" && unit.failure?.outcome === "fail") || unit.reviewerCorrection || unit.terminalRescue ||
           state.units.some(candidate => candidate.terminalRescue)) throw new Error("operator-mission-normal-remediation-unavailable");
       await this.verifyControls(unit);
       if (unit.directExecution) {
@@ -2254,8 +2254,10 @@ export class OperatorRuntime {
       }
       // The ordinary retry keeps its exact scope and validation, but the next Worker needs the
       // host-observed failed command/exit rather than reconstructing it from an earlier session.
-      unit.task = { ...unit.task, prompt: `${unit.task.prompt}\nnormal_remediation_prior_validation: ${JSON.stringify({
-        command: unit.failure.command, exit_code: unit.failure.exitCode })}${unit.validationRegistration
+      const previousPrompt = unit.task.prompt.replace(/\nnormal_remediation_(?:prior_validation|validation): .+$/gmu, "");
+      unit.task = { ...unit.task, prompt: `${previousPrompt}\nnormal_remediation_prior_validation: ${JSON.stringify(unit.failure
+        ? { command: unit.failure.command, exit_code: unit.failure.exitCode } : { command: null, exit_code: null,
+          result: "ended without a recorded validation result; continue its existing changes" })}${unit.validationRegistration
         ? `\nnormal_remediation_validation: ${JSON.stringify({ validation: unitValidation(unit), validation_cwd: unitValidationCwd(unit) })}` : ""}` };
       unit.normalRemediationUsed = true;
       unit.status = "pending";

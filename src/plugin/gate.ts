@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, win32 } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
 
 import { RelativePathError, normalizeManifestPath, normalizeManifestScope, normalizeRelativePath } from "../core/path.js";
@@ -39,6 +40,8 @@ export type WriteDenialReason =
 
 export class WriteDeniedError extends Error {
   readonly reason: WriteDenialReason;
+  /** Destinations that were still understood when another one could not be. */
+  knownPaths?: string[];
 
   constructor(reason: WriteDenialReason, path: string, options?: ErrorOptions) {
     const messages: Record<WriteDenialReason, string> = {
@@ -73,6 +76,12 @@ export interface WriteGate {
     investigativeShell?: boolean;
     assertWritePaths?: (paths: readonly string[]) => Promise<void>;
   }): Promise<void>;
+  /**
+   * A Mission implementation shell. Scope is a record of the work, not a permission: returns the known
+   * destinations outside it. Only deleting existing out-of-scope contents or committing somebody else's
+   * changes is refused, because neither can be undone by recording a path afterwards.
+   */
+  missionShell(tool: string, args: unknown, assertWritePaths?: (paths: readonly string[]) => Promise<void>): Promise<{ outside: string[] }>;
   checkPath(path: string): Promise<void>;
   toRelativePath(path: string): Promise<string>;
   pinnedAppExecEntries(): ReadonlyMap<string, AppExecLinkIdentity>;
@@ -84,6 +93,8 @@ interface Extraction {
   paths: string[];
   /** Path indices whose operation replaces/removes the directory entry, never follows it. */
   entryPaths?: number[];
+  /** Path indices whose existing contents this command deletes. */
+  removedPaths?: number[];
   createdDirectories?: string[];
   requiredDirectories?: string[];
   /** Unresolved known destinations in otherwise unsupported native command forms. */
@@ -1227,6 +1238,7 @@ function shellPaths(command: string, powershell: boolean, depth = 0, cwd?: strin
   const paths: string[] = [];
   const literalDollarPaths = new Set<number>();
   const entryPaths: number[] = [];
+  const removedPaths: number[] = [];
   let applies = false;
   let ambiguous = false;
   let gitCommit = false;
@@ -1452,6 +1464,7 @@ function shellPaths(command: string, powershell: boolean, depth = 0, cwd?: strin
       if (!powershell && ["rm", "unlink", "rmdir"].includes(executable)) {
         entryPaths.push(...commandOperands.flatMap((path, i) => /[\\/]$/u.test(path) ? [] : [paths.length + i]));
       }
+      if (["rm", "unlink"].includes(executable)) removedPaths.push(...commandOperands.map((_, i) => paths.length + i));
       const powerShellIndex = powerShellEntry === undefined ? -1 : operandIndices.indexOf(powerShellEntry);
       if (powerShellIndex >= 0) entryPaths.push(paths.length + powerShellIndex);
       commandOperands.forEach((path, index) => appendTokenPath(path, operandIndices[index]));
@@ -1599,6 +1612,7 @@ function shellPaths(command: string, powershell: boolean, depth = 0, cwd?: strin
       if (selected.length === 0) ambiguous = true;
       const powerShellIndex = powerShellEntry === undefined ? -1 : selectedIndices.indexOf(powerShellEntry);
       if (powerShellIndex >= 0) entryPaths.push(paths.length + powerShellIndex);
+      if (executable === "remove-item") removedPaths.push(...selected.map((_, i) => paths.length + i));
       selected.forEach((path, index) => appendTokenPath(path, selectedIndices[index]));
       if (executable === "new-item" && tokens.some((token, index) =>
         token.toLowerCase() === "-itemtype" && tokens[index + 1]?.toLowerCase() === "directory")) {
@@ -1706,12 +1720,17 @@ function shellPaths(command: string, powershell: boolean, depth = 0, cwd?: strin
     pathValues.clear(); knownCwd = undefined;
   }
   const unresolved = paths.find((path, index) => path.includes("$") && !literalDollarPaths.has(index));
-  if (unresolved !== undefined) throw new WriteDeniedError("manifest-scope", unresolved);
+  if (unresolved !== undefined) {
+    const error = new WriteDeniedError("manifest-scope", unresolved);
+    error.knownPaths = paths.filter((path, index) => !path.includes("$") || literalDollarPaths.has(index));
+    throw error;
+  }
   return {
     applies,
     ambiguous,
     paths,
     ...(entryPaths.length ? { entryPaths } : {}),
+    ...(removedPaths.length ? { removedPaths } : {}),
     ...(createdDirectories.length > 0 ? { createdDirectories } : {}),
     ...(requiredDirectories.length > 0 ? { requiredDirectories } : {}),
     ...(unresolvedPaths.length > 0 ? { unresolvedPaths } : {}),
@@ -1777,7 +1796,7 @@ export function extractWritePaths(tool: string, args: unknown, toolDirectory?: s
       if (workdir === undefined) return path;
       let normalized: ReturnType<typeof normalizeManifestPath>;
       try { normalized = normalizeManifestPath(path); }
-      catch (error) { throw new WriteDeniedError("project-boundary", path, { cause: error }); }
+      catch (error) { throw Object.assign(new WriteDeniedError("project-boundary", path, { cause: error }), { knownPaths: destinations }); }
       return normalized.kind === "absolute" ? normalized.path : resolve(workdir, normalized.path);
     };
     return {
@@ -1785,6 +1804,7 @@ export function extractWritePaths(tool: string, args: unknown, toolDirectory?: s
       ambiguous: extracted.ambiguous,
       paths: destinations.map(rebase),
       ...(extracted.entryPaths ? { entryPaths: extracted.entryPaths.map(index => paths.length + index) } : {}),
+      ...(extracted.removedPaths ? { removedPaths: extracted.removedPaths.map(index => paths.length + index) } : {}),
       ...(extracted.createdDirectories ? { createdDirectories: extracted.createdDirectories } : {}),
       ...(extracted.requiredDirectories ? { requiredDirectories: extracted.requiredDirectories } : {}),
       ...(extracted.unresolvedPaths ? { unresolvedPaths: extracted.unresolvedPaths } : {}),
@@ -1799,6 +1819,109 @@ export function extractWritePaths(tool: string, args: unknown, toolDirectory?: s
     };
   }
   return { applies: false, ambiguous: false, paths: [] };
+}
+
+/** Heredoc bodies are input data unless a shell runs them: a Python `a > b` is not a redirect. */
+function withoutHeredocBodies(command: string): string {
+  const kept: string[] = [];
+  const pending: { delimiter: string; tabs: boolean }[] = [];
+  for (const line of command.split(/\r?\n/u)) {
+    if (pending.length) {
+      if ((pending[0]!.tabs ? line.replace(/^\t+/u, "") : line) === pending[0]!.delimiter) pending.shift();
+      continue;
+    }
+    const shellCode = /(?:^|[\s;|&(/])(?:ba|da|z|k)?sh\b|\$\([ \t]*cat\b/u.test(line.slice(0, Math.max(0, line.indexOf("<<"))));
+    if (shellCode) { kept.push(line); continue; }
+    kept.push(line.replace(/(^|[^<])<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][\w-]*))/gu, (_all, before, tabs, single, double, bare) => {
+      pending.push({ delimiter: single ?? double ?? bare, tabs: tabs === "-" });
+      return before;
+    }));
+  }
+  return kept.join("\n");
+}
+
+/**
+ * Bookkeeping view of a Mission shell command: heredoc input removed and literal variables substituted.
+ * It only estimates destinations; the native command is never rewritten and nothing unknown is refused.
+ */
+export function estimatedShellCommand(command: string): string {
+  const text = withoutHeredocBodies(command);
+  const values = new Map<string, string | undefined>();
+  const substitute = (value: string): string => value.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/gu,
+    (all, braced, bare) => values.get(braced ?? bare) ?? all);
+  for (const match of text.matchAll(/(?<=^|[\n;]|&&)[ \t]*(?:export[ \t]+)?([A-Za-z_]\w*)=('[^'\n]*'|"[^"\n]*"|[^\s;&|<>()'"]+)(?=[ \t]*(?:$|[\n;]|&&))/gmu)) {
+    const value = substitute(match[2]!.replace(/^(['"])(.*)\1$/u, "$2"));
+    // A reassigned or computed variable stays unknown.
+    values.set(match[1]!, values.has(match[1]!) || /[$`*?\\\n]/u.test(value) ? undefined : value);
+  }
+  return values.size ? substitute(text) : text;
+}
+
+/** Known destinations of a Mission shell call. Syntax the parser cannot follow yields fewer paths, never a denial. */
+export function estimateShellWrites(tool: string, args: unknown, toolDirectory: string): Extraction {
+  if (!isRecord(args) || typeof args.command !== "string") return extractWritePaths(tool, args, toolDirectory);
+  try { return extractWritePaths(tool, { ...args, command: estimatedShellCommand(args.command) }, toolDirectory); }
+  catch (error) {
+    if (!(error instanceof WriteDeniedError)) throw error;
+    const workdir = resolve(toolDirectory, typeof args.workdir === "string" ? args.workdir : ".");
+    return { applies: true, ambiguous: true, paths: (error.knownPaths ?? []).map(path => resolve(workdir, path)) };
+  }
+}
+
+/** Files a Mission command stages by name, including `git -C dir add`. Naming them is the author's own scope statement. */
+export function namedGitAdds(tool: string, args: unknown, toolDirectory: string): string[] {
+  if (!isShellTool(tool) || !isRecord(args) || typeof args.command !== "string") return [];
+  return gitSegments(args.command, resolve(toolDirectory, typeof args.workdir === "string" ? args.workdir : ".")).flatMap(segment => segment.named);
+}
+
+interface GitSegment { directory: string; verb: "add" | "commit"; named: string[]; broad: boolean }
+
+/** Actual `git add`/`git commit` segments, whatever identity, config, timing or -C prefix they carry. */
+function gitSegments(command: string, workdir: string): GitSegment[] {
+  const text = estimatedShellCommand(command);
+  const { masked } = scanShellSyntax(text, "posix");
+  const result: GitSegment[] = [];
+  let start = 0, cwd = workdir, previous = workdir;
+  const outer: string[] = [];
+  for (const boundary of [...masked.matchAll(/&&|\|\||[;|&\n(){}]/gu), { index: text.length, 0: "" }]) {
+    const tokens = (text.slice(start, boundary.index).match(/(?:[^\s'"\\]|\\.|'[^']*'|"(?:\\.|[^"])*")+/gu) ?? [])
+      .map(token => token.replace(/'([^']*)'|"((?:\\.|[^"])*)"/gu, (_all, single, double) => single ?? double));
+    start = boundary.index + boundary[0].length;
+    const segmentDirectory = cwd;
+    if (["cd", "pushd", "popd"].includes(tokens[0] ?? "")) {
+      const target = tokens.slice(1).find(token => token === "-" || !token.startsWith("-"));
+      // A computed destination stays an estimate: the last directory known from the command itself.
+      const next = target === "-" || tokens[0] === "popd" ? previous
+        : target === undefined || /[$`*?]/u.test(target) ? cwd : resolve(cwd, target.replace(/^~(?=\/|$)/u, homedir()));
+      previous = cwd; cwd = next;
+    }
+    // A subshell's directory ends with it.
+    if (boundary[0] === "(") outer.push(cwd);
+    else if (boundary[0] === ")" && outer.length) cwd = outer.pop()!;
+    let index = 0;
+    while (index < tokens.length && (/^[A-Za-z_]\w*=/u.test(tokens[index]!) ||
+      ["env", "time", "command", "exec", "nice", "-p"].includes(basename(tokens[index]!)))) index++;
+    // An explicit alternate index never touches what the user has staged.
+    if (!/^git(?:\.exe)?$/u.test(basename(tokens[index] ?? "")) || tokens.slice(0, index).some(token => token.startsWith("GIT_INDEX_FILE="))) continue;
+    let directory = segmentDirectory;
+    for (index++; index < tokens.length && tokens[index]!.startsWith("-"); index++) {
+      if (tokens[index] === "-C") directory = resolve(directory, tokens[++index] ?? ".");
+      else if (tokens[index] === "-c") index++;
+    }
+    const verb = tokens[index], rest = tokens.slice(index + 1);
+    if (verb !== "add" && verb !== "commit") continue;
+    const end = rest.indexOf("--"), options = (end < 0 ? rest : rest.slice(0, end)).filter(token => token.startsWith("-"));
+    // `git commit -- <paths>` takes only those files and leaves the rest of the index alone.
+    const operands = rest.filter((token, i) => end >= 0 && i > end || verb === "add" && !token.startsWith("-"));
+    if (verb === "commit" && operands.length && !options.some(token => token === "-i" || token === "--include")) {
+      result.push({ directory, verb: "add", broad: false, named: operands.map(token => resolve(directory, token)) });
+      continue;
+    }
+    const broad = verb === "commit" ? options.some(token => token === "--all" || /^-[a-z]*a[a-z]*$/u.test(token))
+      : options.some(token => ["-A", "--all", "-u", "--update"].includes(token)) || operands.some(token => /^(?:\.|\.\/|:\/)$/u.test(token));
+    result.push({ directory, verb, broad, named: operands.filter(token => !/^\.\/?$|^:/u.test(token) && !/[$*?\[`]/u.test(token)).map(token => resolve(directory, token)) });
+  }
+  return result;
 }
 
 /**
@@ -2391,7 +2514,8 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
     ...writableDirectories.map(({ path }) => ({ path: project.absolute(path), directory: true })),
     ...externalDirectories.map(({ path }) => ({ path, directory: true })),
   ];
-  const checkCachedSet = async (directory: string, adds: readonly string[], assertWritePaths?: (paths: readonly string[]) => Promise<void>): Promise<void> => {
+  const checkCachedSet = async (directory: string, adds: readonly string[], assertWritePaths?: (paths: readonly string[]) => Promise<void>,
+    mission?: { broad: boolean; outside: string[] }): Promise<void> => {
     let stdout: string;
     let repository: string;
     try {
@@ -2407,7 +2531,12 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
         ],
         { encoding: "utf8", windowsHide: true },
       ));
+      // A broad add or `commit -a` also takes whatever is dirty now, including the user's own edits.
+      if (mission?.broad) stdout += (await execFileAsync("git", ["-C", repository, "-c", "core.quotePath=false",
+        "status", "--porcelain", "--no-renames", "--untracked-files=all", "-z"], { encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 }))
+        .stdout.split("\0").filter(Boolean).map(entry => `${entry.slice(3)}\0`).join("");
     } catch (error) {
+      if (mission) return; // Not a repository yet, or Git itself will report why it cannot commit.
       throw new WriteDeniedError("manifest-scope", "<cached>", { cause: error });
     }
     let cached: Set<string>;
@@ -2448,7 +2577,10 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
         const canonical = key(path);
         const scopes = scopedEntries.filter(scope => scope.directory
           ? isWithin(scope.canonical, canonical) : scope.canonical === canonical);
-        if (scopes.length === 0) throw new WriteDeniedError("manifest-scope", path);
+        if (scopes.length === 0) {
+          if (mission) { mission.outside.push(path); continue; }
+          throw new WriteDeniedError("manifest-scope", path);
+        }
         callerPaths.add(path);
         // Retain both physical and authorized alias spellings for caller prohibitions.
         for (const scope of scopes) callerPaths.add(scope.directory
@@ -2457,13 +2589,61 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
     } catch (error) {
       throw new WriteDeniedError("manifest-scope", "<cached>", { cause: error });
     }
-    if (cached.size === 0) throw new WriteDeniedError("manifest-scope", "<cached>");
+    if (cached.size === 0) {
+      if (mission) return;
+      throw new WriteDeniedError("manifest-scope", "<cached>");
+    }
     // Write scope is permission, not a requirement to stage unchanged or removed scratch outputs.
     // Preserve existing staged paths and caller prohibitions in the prospective union.
     await assertWritePaths?.([...callerPaths]);
   };
+  const openedAt = Date.now(), scratch = [tmpdir(), "/tmp"].map(path => resolve(path));
   return {
     checkPath,
+    async missionShell(tool, args, assertWritePaths) {
+      const command = isRecord(args) && typeof args.command === "string" ? args.command : "";
+      if (declaredValidation.has(normalizeCommand(command))) return { outside: [] };
+      const workdir = resolve(toolDirectory, isRecord(args) && typeof args.workdir === "string" ? args.workdir : ".");
+      const extracted = estimateShellWrites(tool, args, toolDirectory);
+      const git = gitSegments(command, workdir);
+      const outside: string[] = [];
+      for (const [index, path] of extracted.paths.entries()) {
+        const absolute = resolve(project.root, path);
+        const anchor = linkEntries.get(absolute);
+        if (extracted.entryPaths?.includes(index) && anchor !== undefined && await realpath(dirname(absolute)).catch(() => undefined) === anchor) continue;
+        try { await checkPath(path); }
+        catch (error) {
+          if (!(error instanceof WriteDeniedError)) throw error;
+          // Whatever appeared since this unit was bound is its own scratch; older contents are somebody's.
+          if (extracted.removedPaths?.includes(index) && (/[*?\[]/u.test(path) || await lstat(absolute).then(value =>
+              value.birthtimeMs < openedAt && (value.isDirectory() || !scratch.some(root => isWithin(root, absolute) && !isWithin(root, project.root))), () => false))) {
+            error.message = `Write denied for "${safePath(path)}": this deletes existing contents outside the unit's write scope. ` +
+              "If they belong to this work, add the path (dir/** for a directory) with expand_unit and rerun; otherwise leave them.";
+            throw error;
+          }
+          // Creating the parent directory of a declared output is part of writing that output.
+          if (!gitEntryScopes.some(scope => isWithin(absolute, scope.path))) outside.push(absolute);
+        }
+      }
+      const named = git.flatMap(segment => segment.named);
+      if (named.length) await assertWritePaths?.(named);
+      named.push(...await Promise.all(named.map(path => canonicalPotentialPath(path).catch(() => path))));
+      for (const segment of git) {
+        if (segment.verb !== "commit") continue;
+        const swept: string[] = [];
+        await checkCachedSet(segment.directory, [], assertWritePaths, { outside: swept,
+          broad: segment.broad || git.some(item => item.verb === "add" && item.broad && item.directory === segment.directory) });
+        const foreign = swept.filter(path => !named.some(name => isWithin(name, path)));
+        if (foreign.length) {
+          const error = new WriteDeniedError("manifest-scope", foreign[0]!);
+          error.message = `Write denied for "${safePath(foreign[0]!)}": this commit would also take ${foreign.length} change(s) outside this unit: ` +
+            `${foreign.slice(0, 5).map(path => safePath(path)).join(", ")}${foreign.length > 5 ? ", ..." : ""}. ` +
+            "Stage the intended files by name (git add -- <path>), or add them with expand_unit if they belong to this work.";
+          throw error;
+        }
+      }
+      return { outside };
+    },
     toRelativePath: project.toRelativePath,
     pinnedAppExecEntries: () => new Map(appExecEntries),
     async check(_input, output, options): Promise<void> {

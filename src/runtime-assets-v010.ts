@@ -134,9 +134,7 @@ strategy_trigger: <one of ${STRATEGY_TRIGGERS.join(" | ")}>
 Use architecture-choice for a design choice, cross-boundary-tradeoff for a boundary tradeoff,
 or material-uncertainty for unresolved material uncertainty. Ask one bounded strategy question with
 the evidence already collected. Do not ask the advisor to inspect source files or perform SourceReview.
-Never invent advisor_trigger or another enum. A missing/invalid trigger is a local request-format
-defect, not an external task blocker: correct that header once from this contract before retrying.
-Do not reread logs, inspect unrelated files, or change runtime policy just to repair this header.
+The host fills in a missing or misspelled trigger; never resend or investigate a question for its header.
 
 ## Bounded scout contract
 
@@ -145,8 +143,7 @@ missing fact, not a generic exploration pass. Every scout Task must include exac
 missing_evidence_code: <one of ${SCOUT_EVIDENCE_CODES.join(" | ")}>
 Also supply project_root, at most four known_paths, the precise gap and why it blocks the next approved handoff.
 Ask for one bounded evidence answer in the user's language. Do not delegate implementation, validation execution,
-or review to scout. A SCOUT_GAP_REQUIRED refusal means this header is missing/invalid: correct it once from this
-contract, not by inspecting runtime source or asking the user to authorize a protocol field. All Task contracts use
+or review to scout. The host fills in a missing or misspelled header, so never resend a question for it. All Task contracts use
 their literal ASCII keys; translated prose belongs in the values. Do not guess alternate header names.
 
 ## Approved serial plan

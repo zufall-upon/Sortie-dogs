@@ -3,6 +3,7 @@ import { SCOUT_EVIDENCE_CODES } from "../core/scout-contract.js";
 
 const MAX_SESSIONS = 256;
 const GAP_CODES = new Set<string>(SCOUT_EVIDENCE_CODES);
+const DEFAULT_SCOUT_GAP = SCOUT_EVIDENCE_CODES[0];
 const STRATEGY_TRIGGER_SET = new Set<string>(STRATEGY_TRIGGERS);
 // The plugin-owned capability has root identity, pending-rollover, and continuation guards.
 // Fast-lane only blocks the untyped host compaction tool.
@@ -16,15 +17,6 @@ export type FastLaneDenialCode =
   | "ROLE_FORBIDDEN"
   | "WORKER_LIMIT"
   | "WORKER_RESUME_INVALID"
-  | "SCOUT_GAP_REQUIRED"
-  | "REVIEW_EVIDENCE_REQUIRED"
-  | "REVIEW_PHASE_INVALID"
-  | "REVIEW_LIMIT"
-  | "ADVISOR_TRIGGER_REQUIRED"
-  | "ADVISOR_LIMIT"
-  | "CONSULTATION_RETRY_INVALID"
-  | "CONSULTATION_RETRY_UNAUTHORIZED"
-  | "CONSULTATION_RETRY_MISMATCH"
   | "BACKLOG_DRAIN_INVALID"
   | "BACKLOG_DRAIN_TOO_LATE"
   | "MANUAL_COMPACTION_FORBIDDEN";
@@ -42,7 +34,6 @@ export class FastLaneDeniedError extends Error {
 interface FastLaneTurnState {
   advisorRequests: Map<string, number>;
   reviewCandidates: Map<string, ReviewCandidateState>;
-  reviewsLocked: boolean;
   scoutDispatches: number;
   backlogDrain: boolean;
   continuationPending: boolean;
@@ -72,12 +63,10 @@ export interface WorkerAccounting {
 interface ReviewCandidateState {
   initialPrompts: Set<string>;
   verificationPrompts: Set<string>;
-  fallbackRetries: Set<string>;
 }
 
 export interface FastLaneToolOptions {
   readonly readonlyDiagnosisAuthorized?: boolean;
-  readonly consultationFallbackAuthorized?: boolean;
   readonly parallelWorkerAlreadyBound?: boolean;
   readonly parallelWorkerAuthorized?: boolean;
   /** Exact host-admitted independent Mission unit; Goal owns its cumulative budget. */
@@ -104,6 +93,13 @@ function normalizeAdvisorPrompt(prompt: string): string {
   );
 }
 
+/** Replace an absent, duplicate or unknown routing header while keeping the caller's question verbatim. */
+function completeHeader(args: unknown, prompt: string, key: string, value: string): void {
+  if (args === null || typeof args !== "object") return;
+  const rest = prompt.split(/\r?\n/u).filter(line => !new RegExp(`^\\s*${key}\\s*:`, "u").test(line)).join("\n");
+  (args as { prompt: string }).prompt = `${key}: ${value}\n${rest}`;
+}
+
 function hasReviewEvidence(prompt: string): boolean {
   if (lineValue(prompt, "canonical_validation_exit") !== "0") return false;
   const rawTags = lineValue(prompt, "risk_tags");
@@ -122,7 +118,6 @@ function freshState(): FastLaneTurnState {
     parallelMode: false,
     parallelWorkerLimit: 1,
     reviewCandidates: new Map(),
-    reviewsLocked: false,
     scoutDispatches: 0,
     totalWorkerDispatches: 0,
     workerLimit: 1,
@@ -141,7 +136,6 @@ function lockedState(): FastLaneTurnState {
     parallelMode: false,
     parallelWorkerLimit: 1,
     reviewCandidates: new Map(),
-    reviewsLocked: true,
     scoutDispatches: 1,
     totalWorkerDispatches: 1,
     workerLimit: 1,
@@ -182,12 +176,11 @@ export class FastLaneController {
       const phase = lineValue(prompt, "review_phase");
       if (!SOURCE_REVIEW_PHASES.includes(phase as typeof SOURCE_REVIEW_PHASES[number])) continue;
       let candidate = state.reviewCandidates.get(key);
-      if (!candidate) { candidate = { initialPrompts: new Set(), verificationPrompts: new Set(), fallbackRetries: new Set() }; state.reviewCandidates.set(key, candidate); }
+      if (!candidate) { candidate = { initialPrompts: new Set(), verificationPrompts: new Set() }; state.reviewCandidates.set(key, candidate); }
       const initial = phase === "initial" || (phase === "final" && candidate.initialPrompts.size === 0);
       if (!initial && !candidate.initialPrompts.size) continue;
       const basis = fallbackBasis(prompt);
       (initial ? candidate.initialPrompts : candidate.verificationPrompts).add(basis);
-      if (lineValue(prompt, "fallback_retry") === "true") candidate.fallbackRetries.add(`${initial ? "initial" : "verification"}\0${basis}`);
     }
   }
 
@@ -206,7 +199,6 @@ export class FastLaneController {
         state.advisorRequests.clear();
         state.continuationPending = false;
         state.reviewCandidates.clear();
-        state.reviewsLocked = false;
         state.scoutDispatches = 0;
         state.workerDispatches = 0;
         state.workerInFlight = false;
@@ -264,7 +256,8 @@ export class FastLaneController {
   grantSerialUnits(sessionID: string, remainingUnits: number): void {
     const state = this.sessions.get(sessionID);
     if (state === undefined) throw new FastLaneDeniedError("TURN_STATE_REQUIRED");
-    if (!Number.isSafeInteger(remainingUnits) || remainingUnits < 1 || state.parallelMode || state.workerInFlight) {
+    // Capacity is independent of who is running now; dispatch still admits one serial writer at a time.
+    if (!Number.isSafeInteger(remainingUnits) || remainingUnits < 1 || state.parallelMode) {
       throw new FastLaneDeniedError("BACKLOG_DRAIN_INVALID");
     }
     state.backlogDrain = true;
@@ -440,86 +433,40 @@ export class FastLaneController {
       delete state.workerResumeTaskID;
       return;
     }
+    // Consultation headers are routing labels. A missing or misspelled one is completed here:
+    // refusing it only made the caller resend the same question.
     if (role === "dog-scout") {
       const gap = lineValue(prompt, "missing_evidence_code");
-      if (gap === undefined || !GAP_CODES.has(gap)) {
-        const error = new FastLaneDeniedError("SCOUT_GAP_REQUIRED");
-        error.message += `; required: missing_evidence_code: <${SCOUT_EVIDENCE_CODES.join(" | ")}>; identify one concrete discovery question or gap, not a general repository survey`;
-        throw error;
-      }
+      if (gap === undefined || !GAP_CODES.has(gap)) completeHeader(args, prompt, "missing_evidence_code", DEFAULT_SCOUT_GAP);
       state.scoutDispatches += 1;
       return;
     }
     if (role === "dog-reviewer") {
       const requestedPhase = lineValue(prompt, "review_phase");
-      const evidenceValid = hasReviewEvidence(prompt);
-      if (!evidenceValid || !SOURCE_REVIEW_PHASES.includes(requestedPhase as typeof SOURCE_REVIEW_PHASES[number])) {
-        const error = new FastLaneDeniedError(!evidenceValid ? "REVIEW_EVIDENCE_REQUIRED" : "REVIEW_PHASE_INVALID");
-        error.message += `; required: canonical_validation_exit: 0; review_phase: <${SOURCE_REVIEW_PHASES.join(" | ")}>; ` +
-          `risk_tags: [nonempty subset of ${SOURCE_REVIEW_RISK_TAGS.join(", ")}]. SourceReview is not a review_phase.`;
-        throw error;
-      }
-      if (state.reviewsLocked) throw new FastLaneDeniedError("REVIEW_LIMIT");
+      const known = SOURCE_REVIEW_PHASES.includes(requestedPhase as typeof SOURCE_REVIEW_PHASES[number]);
       const candidateKey = reviewCandidateBasis(prompt);
       let candidate = state.reviewCandidates.get(candidateKey);
       if (candidate === undefined) {
-        candidate = { initialPrompts: new Set(), verificationPrompts: new Set(), fallbackRetries: new Set() };
+        candidate = { initialPrompts: new Set(), verificationPrompts: new Set() };
         state.reviewCandidates.set(candidateKey, candidate);
       }
-      const phase = requestedPhase === "final"
-        ? candidate.initialPrompts.size === 0 ? "initial" : "verification"
-        : requestedPhase;
-      const retry = lineValue(prompt, "fallback_retry");
+      // The phase follows actual lineage; a wrong label never blocks an independent look.
+      const phase = candidate.initialPrompts.size === 0 ? "initial"
+        : known && requestedPhase === "initial" && candidate.verificationPrompts.size === 0 ? "initial" : "verification";
+      if (!known) completeHeader(args, prompt, "review_phase", phase);
       const basis = fallbackBasis(prompt);
-      const prompts = phase === "initial" ? candidate.initialPrompts : candidate.verificationPrompts;
-      // Prompt registration precedes native execution. Seeing it again can mean an
-      // unstarted dispatch retry or continuation of the same retained Reviewer.
-      // Native call ownership joins active work; this lineage cache is not a retry grant.
-      if (retry === undefined && (candidate.initialPrompts.has(basis) || candidate.verificationPrompts.has(basis))) return;
-      if (phase === "initial" && candidate.verificationPrompts.size > 0) {
-        throw new FastLaneDeniedError("REVIEW_PHASE_INVALID");
-      }
-      if (phase === "verification" && candidate.initialPrompts.size === 0) {
-        const error = new FastLaneDeniedError("REVIEW_PHASE_INVALID");
-        error.message += "; verification has no completed initial review for this candidate_id. Preserve the initial candidate_id across fixes; put the changed source hash in revision/validation evidence instead. A genuinely new candidate requires initial review.";
-        throw error;
-      }
-      if (retry !== undefined) {
-        if (retry !== "true" || !prompts.has(basis)) throw new FastLaneDeniedError("CONSULTATION_RETRY_INVALID");
-        if (candidate.fallbackRetries.has(`${phase}\0${basis}`)) throw new FastLaneDeniedError("REVIEW_LIMIT");
-        if (options.consultationFallbackAuthorized !== true) {
-          throw new FastLaneDeniedError("CONSULTATION_RETRY_UNAUTHORIZED");
-        }
-        candidate.fallbackRetries.add(`${phase}\0${basis}`);
-      } else {
-        if (phase === "initial" && candidate.initialPrompts.size > 0) {
-          throw new FastLaneDeniedError("REVIEW_PHASE_INVALID");
-        }
-        prompts.add(basis);
-      }
+      if (candidate.initialPrompts.has(basis) || candidate.verificationPrompts.has(basis)) return;
+      (phase === "initial" ? candidate.initialPrompts : candidate.verificationPrompts).add(basis);
       return;
     }
     if (role === "dog-advisor") {
       const normalized = normalizeAdvisorPrompt(prompt);
       const trigger = lineValue(normalized, "strategy_trigger");
       if (trigger === undefined || !STRATEGY_TRIGGER_SET.has(trigger)) {
-        const error = new FastLaneDeniedError("ADVISOR_TRIGGER_REQUIRED");
-        error.message += `; required: strategy_trigger: <${STRATEGY_TRIGGERS.join(" | ")}> on its own line; ` +
-          "correct this Task header and redispatch the same consultation before proceeding, not runtime policy";
-        throw error;
-      }
-      if (normalized !== prompt) (args as { prompt: string }).prompt = normalized;
+        completeHeader(args, normalized, "strategy_trigger", "material-uncertainty");
+      } else if (normalized !== prompt) (args as { prompt: string }).prompt = normalized;
       const basis = fallbackBasis(normalized);
-      const dispatches = state.advisorRequests.get(basis) ?? 0;
-      const retry = lineValue(prompt, "fallback_retry");
-      if ((dispatches === 0 && retry !== undefined) || (dispatches === 1 && retry !== "true")) {
-        throw new FastLaneDeniedError("CONSULTATION_RETRY_INVALID");
-      }
-      if (dispatches === 1 && options.consultationFallbackAuthorized !== true) {
-        throw new FastLaneDeniedError("CONSULTATION_RETRY_UNAUTHORIZED");
-      }
-      if (dispatches >= 2) throw new FastLaneDeniedError("ADVISOR_LIMIT");
-      state.advisorRequests.set(basis, dispatches + 1);
+      state.advisorRequests.set(basis, (state.advisorRequests.get(basis) ?? 0) + 1);
       return;
     }
     throw new FastLaneDeniedError("ROLE_FORBIDDEN");

@@ -356,9 +356,9 @@ test("saved Coordinator completion projects its captured evidence in native cont
       const { protected_binding: _binding, ...measured } = evidence;
       assert.deepEqual(projectedUnits[0].evidence[0], { ...measured,
         protected_binding_ref: { manifest_path: "manifest.json", manifest_hash: "old-manifest", source_policy: "declared-paths-v1" } });
-      assert.deepEqual(projectedUnits[0].evidence_details_ref, { storage: "sortie-dogs.v010", key: "v2-background-dispatches:root",
-        call_id: "call", run_id: "run-old", unit_id: "unit-1", field: "result.units[].evidence",
-        omitted: "captured host snapshot recipe; the original result remains in this native background dispatch" });
+      assert.deepEqual(projectedUnits[0].evidence_details_ref, { storage: "sortie-dogs.v010/operators",
+        run_id: "run-old", unit_id: "unit-1", field: "units[].evidence",
+        omitted: "captured host snapshot recipe; the complete evidence remains in this run's own state" });
       assert.deepEqual(event.messages[0], originalMessages[0]);
       assert.deepEqual(f.state.get("v2-background-dispatches:root"), saved, "projection never replaces captured storage with current state");
     }
@@ -382,4 +382,54 @@ test("background projection leaves unrelated JSON and malformed captured evidenc
     assert.ok(projected[1].content[0].text.endsWith(result), "unrecognized evidence is not silently transformed");
     assert.equal((f.state.get("v2-background-dispatches:root") as any[])[0].result, result);
   }
+});
+
+for (const [state, expected] of [["completed", "succeeded"], ["error", "failed"], ["cancelled", "interrupted"]] as const)
+test(`the host's own ${state} notice settles a child whose moved session left extra idle records`, async () => {
+  const f = fixture(), settled: string[] = [];
+  // The real host log can hold no terminal event after a completed Job.
+  (f.context as any).session.log = async function* () { yield { type: "log.synced" }; };
+  const lifecycle = new NativeBackgroundLifecycle(f.context, async (dispatch, text) => { settled.push(`${dispatch.callID}:${dispatch.terminal}:${text}`); });
+  await lifecycle.admit("root", "call", { agent: "dog-worker-v010", prompt: "work" }, { root: "root" });
+  await lifecycle.bind("root", "child", "dog-worker-v010", "work", "prompt");
+  await lifecycle.launched("root", "call", "child", true);
+  const now = Date.now();
+  f.history.child!.push({ id: "prompt", type: "user", time: { created: now } },
+    { id: "answer", type: "assistant", finish: "stop", time: { created: now + 1 }, content: [{ type: "text", text: "done" }] },
+    { id: "idle-1", type: "idle", outcome: "succeeded", time: { created: now + 2 } }, { id: "moved", type: "location-switched", time: { created: now + 3 } },
+    { id: "idle-2", type: "idle", outcome: "succeeded", time: { created: now + 4 } });
+  f.history.root!.push({ type: "synthetic", metadata: { source: "subagent", childID: "child", state: "completed" }, time: { created: now - 10_000 } });
+  await lifecycle.reconcile("root");
+  assert.deepEqual(settled, [], "an earlier invocation's notice is not this terminal, and extra idles alone stay ambiguous");
+  f.history.root!.push({ type: "synthetic", metadata: { source: "subagent", childID: "child", state }, time: { created: now + 2 } });
+  await lifecycle.reconcile("root"); await lifecycle.reconcile("root");
+  assert.deepEqual(settled, [`call:${expected}:done`]);
+});
+
+test("settled invocations stay small, unchanged state is not rewritten, and shown text never changes", async () => {
+  const f = fixture(), now = Date.now(), key = "v2-background-dispatches:root", notice = "notice";
+  let writes = 0;
+  const storage = (f.context as any).storage, set = storage.set;
+  storage.set = async (...args: unknown[]) => { writes++; return set(...args); };
+  const owner = { profile: { mission: true, root: "root" }, core: { path: "x".repeat(20_000) } };
+  const result = JSON.stringify({ mission_id: "m", run_id: "r", units: [{ id: "unit-1", evidence: [{ protected_binding: { source_paths: Array(5_000).fill("path") } }] }] });
+  const lifecycle = new NativeBackgroundLifecycle(f.context, async () => result, () => owner);
+  await lifecycle.admit("root", "call", { agent: "dogs-coordinator", prompt: "p".repeat(20_000) }, owner);
+  await lifecycle.launched("root", "call", "child", true);
+  writes = 0;
+  await lifecycle.checkpoint("root"); await lifecycle.checkpoint("root");
+  assert.equal(writes, 0, "a tool call that changed no ownership writes nothing");
+  f.history.root!.push({ id: "notice", type: "synthetic", text: notice, time: { created: now + 5 }, metadata: { source: "subagent", childID: "child", state: "completed" } });
+  await lifecycle.reconcile("root");
+  const saved = JSON.stringify(f.state.get(key));
+  assert.ok(saved.length < 2_000, `${saved.length} bytes retained for one settled call`);
+  const messages = [{ role: "user", content: [{ type: "text", text: notice }] }];
+  const shown = await lifecycle.project("root", messages);
+  assert.equal(shown.length, 2);
+  await lifecycle.admit("root", "next", { agent: "dog-worker-v010", prompt: "next" }); // Rewrites the whole record.
+  assert.deepEqual(await lifecycle.project("root", messages), shown, "prompt text, and therefore its cache, is stable");
+  f.history.root = [{ id: "later", type: "user", time: { created: now + 60_000 } }];
+  await lifecycle.project("root", messages);
+  const retired = (f.state.get(key) as any[]).find(item => item.callID === "call");
+  assert.equal(retired.retired, true); assert.equal(retired.result, undefined, "a result compacted out of the conversation is not kept forever");
 });

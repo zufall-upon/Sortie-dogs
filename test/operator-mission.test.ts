@@ -443,13 +443,14 @@ test("Operator recovers a registered native check in a linked worktree within a 
   await chat("request"); await tool("start_mission", { requirements: ["Check the linked checkout"] });
   assert.equal((await tool("plan_units", plan)).status, "direct-unit-running");
 
-  // Real validation start rejects a marker impersonating the other checkout.
+  // An impersonating marker cannot bind evidence, but the native check itself still runs.
   await writeFile(marker, await readFile(join(other, ".git")));
-  await assert.rejects(hooks["tool.execute.before"]!(call("bad-check"), { args }), error => {
-    assert.match(String(error), /mission-validation-snapshot-unavailable:.*untrusted-nested-git-metadata/);
-    assert.doesNotMatch(String(error), /repository|checkout|other/);
-    return true;
-  });
+  await hooks["tool.execute.before"]!(call("bad-check"), { args });
+  const unbound = { output: "USEFUL_CHECK_PASSED", metadata: { exit: 0, status: "completed" } };
+  await hooks["tool.execute.after"]!({ ...call("bad-check"), args }, unbound);
+  assert.match(unbound.output, /^USEFUL_CHECK_PASSED\n\nSORTIE_VALIDATION_UNBOUND: .*untrusted-nested-git-metadata/u);
+  assert.doesNotMatch(unbound.output, /repository|checkout|other/);
+  assert.equal((await tool("finish_direct_unit")).status, "direct-unit-awaits-validation", "a real but unbound result is never formal evidence");
   const before = await tool("operator_status");
   assert.equal((await tool("cancel_operator", { reason: "plain" })).status, "cancelled");
   const cancelled = await tool("operator_status");
@@ -1582,7 +1583,7 @@ test("cold mission reopens only the terminal native dispatch and retains its Coo
   assert.equal((await cold.required("root")).dispatchOpen, true);
 }));
 
-test("generated proof retains negative constraints and rejects dropped requirements or control writes", async () => fixture(async directory => {
+test("generated proof retains negative constraints and omitted requirements, and rejects control writes", async () => fixture(async directory => {
   const missions = new OperatorMissionRuntime(directory, V010_RUNTIME_PROFILE);
   await missions.capture("root", { id: "u1", text: "Fix result; do not change tests" });
   const mission = await missions.start("root", ["Fix result", "Do not change tests"]);
@@ -1595,12 +1596,16 @@ test("generated proof retains negative constraints and rejects dropped requireme
   assert.deepEqual(handoff.ext["sortie-dogs/acceptance-continuity"].criteria, inferred.acceptance);
   assert.deepEqual(handoff.ext["sortie-dogs/unit-coverage"].indices, [0, 1]);
   assert.equal(run.phase, "prepared", "scheduling all requirements is not completion evidence");
-  assert.throws(() => missionPlan(mission, [unit, { ...unit, validation: ["node other.mjs"] }]), /splitting multiple requirements/);
+  for (const requirement_ids of [undefined, [], ["R9"]]) {
+    const split = missionPlan(mission, [{ ...unit, requirement_ids }, { ...unit, title: "Other", write: ["other.txt"], validation: ["node other.mjs"], requirement_ids: ["R2"] }]);
+    assert.deepEqual(split.units.map(item => item.acceptance_indices), [[0, 1], [1]], "an unnamed relation keeps the whole request in view");
+  }
   const related = { ...unit, requirement_ids: ["R1", "R2"] };
   const plan = missionPlan(mission, [related]);
   assert.deepEqual(plan.acceptance, ["Fix result", "Do not change tests"]);
   assert.deepEqual(plan.units[0]!.acceptance_indices, [0, 1]);
-  assert.throws(() => missionPlan(mission, [{ ...unit, requirement_ids: ["R1"] }]), /mission-uncovered: R2/);
+  assert.deepEqual(missionPlan(mission, [{ ...unit, requirement_ids: ["R1"] }]).units[0]!.acceptance_indices, [0, 1],
+    "an omitted R ID stays with the last unit instead of refusing the plan");
   assert.throws(() => missionPlan(mission, [{ ...related, write: [".git"] }]), /control-write-forbidden/);
   assert.throws(() => missionPlan(mission, [{ ...unit, write: ["../escape"] }]));
 }));

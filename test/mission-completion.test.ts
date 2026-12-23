@@ -1150,9 +1150,6 @@ for (const actor of ["root", "coordinator"] as const) test(`early parallel Scout
     const before = await missions.required("root");
     const ledgerPath = join(directory, ".sortie-dogs-v010/run-flight", `${createHash("sha256").update("v010\0root").digest("hex")}.json`);
     const budget = await RunFlightLedger.readGoalFile(ledgerPath);
-    await assert.rejects(hooks["tool.execute.before"]!({ tool: "task", sessionID: actor, callID: "invalid-gap" }, {
-      args: { subagent_type: "dog-scout-v010", prompt: "Explore everything" },
-    }), /SCOUT_GAP_REQUIRED/u);
     // Admit independent questions together, not three sequential Scout/result turns.
     await Promise.all(gaps.map(gap => hooks["tool.execute.before"]!({ tool: "task", sessionID: actor, callID: `call-${gap}` }, {
       args: { subagent_type: "dog-scout-v010", description: `Find ${gap}`, prompt:

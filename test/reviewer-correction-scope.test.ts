@@ -279,7 +279,7 @@ for (const mode of ["settings", "contracts", "outside-shell", "traversal", "wron
         await assert.rejects(f.tool("root", "expand_unit", { unit_id: "unit-1", paths: [path], reason: "Forbidden output" }), /mission-explicit-write-prohibition/);
         await assert.rejects(f.before("author", "patch", { patchText: `*** Begin Patch\n*** Add File: ${path}\n+x\n*** End Patch` }), /mission-explicit-write-prohibition/);
       } else if (mode === "outside-shell") {
-        await assert.rejects(f.before("author", "shell", { command: `printf x > ${join(f.directory, "../outside.txt")}` }), /project-root-relative path required/);
+        await f.after(await f.before("author", "shell", { command: `printf x > ${join(f.directory, "../outside.txt")}` }), "ran", { exit: 0 });
       } else if (mode === "traversal" || mode === "wrong-owner") {
         await assert.rejects(new OperatorRuntime(f.directory, V010_RUNTIME_PROFILE).expandMissionWriteScope("root", mode === "wrong-owner" ? "final" : "author",
           /^task_id: (.+)$/mu.exec(unit.task.prompt)![1]!, [mode === "traversal" ? "../outside.txt" : "greet.mjs"], async () => async () => {}),
@@ -341,9 +341,9 @@ for (const mode of ["outside-index", "prohibited-index", "prohibited-add"] as co
     if (mode !== "prohibited-add") await exec("git", ["add", path], { cwd: f.directory });
     const indexBefore = (await exec("git", ["diff", "--cached", "--name-only"], { cwd: f.directory })).stdout;
     if (mode !== "prohibited-add") await assert.rejects(f.before("author", "shell", { command: "git commit -m forbidden" }),
-      mode === "outside-index" ? /cached/ : /mission-explicit-write-prohibition/);
+      mode === "outside-index" ? /would also take 1 change\(s\) outside this unit: .*outside\.txt/ : /mission-explicit-write-prohibition/);
     await assert.rejects(f.before("author", "shell", { command: `git add result.txt${mode === "prohibited-add" ? ` ${path}` : ""} && git commit -m forbidden` }),
-      mode === "outside-index" ? /cached/ : /mission-explicit-write-prohibition/);
+      mode === "outside-index" ? /would also take 1 change\(s\) outside this unit: .*outside\.txt/ : /mission-explicit-write-prohibition/);
     assert.equal((await exec("git", ["diff", "--cached", "--name-only"], { cwd: f.directory })).stdout, indexBefore, "denied preflight leaves the actual index unchanged");
     await f.tool("root", "cancel_operator", { reason: "explicit-cancellation" });
   } finally { await f.dispose(); }

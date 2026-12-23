@@ -1609,8 +1609,9 @@ for (const topology of ["non-Git parent", "Git parent", "nested Git parent"]) te
     const unit = { title: "Proof", objective: "Verify retained proof", read: ["check.mjs", "proof.txt"], write: [], validation: ["node check.mjs"] };
     await tool("plan_units", { executor: "worker", units: [{ ...unit, write: [output] }] });
     await tool("plan_units", { executor: "self", units: [unit], reason: "Retain historical scope while validating the current proof" });
-    await assert.rejects(tool("review_mission", { risk_tags: ["public-logic"], mode: "independent" }),
-      /mission-review-terminal-unreconciled:direct_unit_still_running/u);
+    const early = await tool("review_mission", { risk_tags: ["public-logic"], mode: "independent" });
+    assert.equal(early.status, "direct-unit-awaits-validation", "Review settles its author's finished checks, and names them while they are missing");
+    assert.equal(early.task, undefined);
     const input = { tool: "shell", sessionID: "root", callID: "proof" }, args = { command: "node check.mjs", workdir: root };
     const started = Date.now();
     await hooks["tool.execute.before"]!(input, { args });

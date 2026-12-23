@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -89,8 +89,12 @@ async function retainAttachment(directory: string, attachment: MissionAttachment
 export async function retainMissionContext(directory: string, sessionID: string, messages: readonly Record<string, unknown>[],
   previous?: MissionContextSource): Promise<{ source: MissionContextSource; entries: PublicMissionContext[] }> {
   const current = publicMissionContext(messages);
-  const retained: PublicMissionContext[] | undefined = previous ? await readFile(previous.path, "utf8")
-    .then(content => JSON.parse(content).entries).catch(() => undefined) : undefined;
+  // Each snapshot already contains every earlier entry, addressed by message/call ID. One growing
+  // file per conversation keeps those references valid; a new full copy per handoff only fills the disk.
+  const path = join(directory, `context-${createHash("sha256").update(sessionID).digest("hex")}.json`);
+  const entriesAt = async (file: string): Promise<PublicMissionContext[] | undefined> => readFile(file, "utf8")
+    .then(content => JSON.parse(content).entries).catch(() => undefined);
+  const retained = await entriesAt(path) ?? (previous && previous.path !== path ? await entriesAt(previous.path) : undefined);
   const merged = new Map((retained ?? []).map(entry => [entry.id, entry]));
   for (const entry of current) {
     const attachments = entry.attachments ? await Promise.all(entry.attachments.map(file => retainAttachment(directory, file)))
@@ -98,12 +102,13 @@ export async function retainMissionContext(directory: string, sessionID: string,
     merged.set(entry.id, { ...entry, ...(attachments?.length ? { attachments } : {}) });
   }
   const entries = [...merged.values()];
-  const content = JSON.stringify({ session_id: sessionID, entries }, null, 2) + "\n";
+  const content = JSON.stringify({ session_id: sessionID, entries }) + "\n";
   const sha256 = createHash("sha256").update(content).digest("hex");
-  const path = join(directory, `context-${sha256}.json`);
-  if (!retained || previous?.sha256 !== sha256) {
+  if (!retained || previous?.sha256 !== sha256 || previous.path !== path) {
     await mkdir(directory, { recursive: true });
-    await writeFile(path, content);
+    const staged = `${path}.${randomUUID()}.tmp`;
+    try { await writeFile(staged, content); await rename(staged, path); }
+    catch (error) { await rm(staged, { force: true }); throw error; }
   }
   const attachments = entries.flatMap(entry => (entry.attachments ?? []).map(file => ({ message_id: entry.id, ...file })));
   return { source: { session_id: sessionID, path, sha256, entries: entries.length,

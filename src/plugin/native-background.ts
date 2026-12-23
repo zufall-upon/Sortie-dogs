@@ -1,6 +1,7 @@
 import type { OpenCodeV2Context } from "./v2.js";
 import type { GoalEvidence } from "../core/goal-bound.js";
 import { missionEvidenceView } from "./mission-review.js";
+import { isDeepStrictEqual } from "node:util";
 
 type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): value is ObjectValue => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -20,10 +21,30 @@ export interface NativeBackgroundDispatch {
   launched: boolean;
   terminal?: "succeeded" | "failed" | "interrupted";
   settled?: boolean;
+  /** The parent conversation was compacted past this invocation, so its result can no longer be shown. */
+  retired?: boolean;
   /** Host-reconciled output for this exact native invocation, not another completion prompt. */
   result?: string;
   /** Exact native foreground output retained if its accounting needs a cold retry. */
   foregroundOutput?: string;
+}
+
+/** The host reports a child Job as completed/error/cancelled; session outcomes use the other spelling. */
+const NATIVE_TERMINAL: Readonly<Record<string, NonNullable<NativeBackgroundDispatch["terminal"]>>> = {
+  completed: "succeeded", succeeded: "succeeded", error: "failed", failed: "failed", cancelled: "interrupted", interrupted: "interrupted" };
+
+/**
+ * This record is read and rewritten around every tool call of its session. A settled invocation only needs its
+ * identity, outcome and result: launch inputs, history baselines and owners served an execution that has ended.
+ */
+export function compactDispatches(dispatches: readonly NativeBackgroundDispatch[]): NativeBackgroundDispatch[] {
+  return dispatches.map(item => {
+    if (!item.settled) return item;
+    const { foregroundOutput: _output, owner, result, ...identity } = item;
+    const mission = object(owner) && object(owner.profile) && owner.profile.mission === true;
+    // Store exactly what the model reads, so its earlier prompt text (and cache) never changes.
+    return { ...identity, input: {}, baseline: [], ...(mission ? { owner: { profile: { mission: true } } } : {}), ...(result === undefined ? {} : { result: modelResult(item, result) }) };
+  });
 }
 
 /** Project the captured Coordinator result, not today's potentially different run or evidence. */
@@ -39,9 +60,8 @@ function modelResult(dispatch: NativeBackgroundDispatch, result: string): string
         !unit.evidence.some((item: ObjectValue) => object(item.protected_binding))) return unit;
     changed = true;
     return { ...unit, evidence: missionEvidenceView(unit.evidence as GoalEvidence[]),
-      evidence_details_ref: { storage: "sortie-dogs.v010", key: key(dispatch.parent), call_id: dispatch.callID,
-        run_id: packet.run_id, unit_id: unit.id, field: "result.units[].evidence",
-        omitted: "captured host snapshot recipe; the original result remains in this native background dispatch" } };
+      evidence_details_ref: { storage: "sortie-dogs.v010/operators", run_id: packet.run_id, unit_id: unit.id, field: "units[].evidence",
+        omitted: "captured host snapshot recipe; the complete evidence remains in this run's own state" } };
   });
   return changed ? JSON.stringify({ ...packet, units }) : result;
 }
@@ -67,7 +87,7 @@ export class NativeBackgroundLifecycle {
   }
   private async write(parent: string, dispatches: NativeBackgroundDispatch[]): Promise<void> {
     if (!this.context.storage) throw new Error("native-background-storage-unavailable");
-    await this.context.storage.set(key(parent), dispatches);
+    await this.context.storage.set(key(parent), compactDispatches(dispatches));
   }
   private async correctionWritersHeld(dispatch: NativeBackgroundDispatch): Promise<boolean> {
     if (dispatch.agent !== "dog-reviewer-v010" || !dispatch.child || !this.correctionAlias) return false;
@@ -178,12 +198,17 @@ export class NativeBackgroundLifecycle {
         item.metadata.source === "subagent" && typeof item.text === "string" && object(item.time));
       const additions = new Map<string, { callID: string; text: string }>();
       let changed = false;
+      const oldest = Math.min(...history.flatMap(item => object(item.time) && typeof item.time.created === "number" ? [item.time.created] : []));
+      for (const dispatch of dispatches) if (dispatch.settled && !dispatch.retired && Number.isFinite(oldest) && dispatch.admittedAt < oldest &&
+          !notifications.some(item => (item.metadata as ObjectValue).childID === dispatch.child)) {
+        dispatch.retired = true; delete dispatch.result; changed = true;
+      }
       for (const notification of notifications) {
         const metadata = notification.metadata as ObjectValue, time = notification.time as ObjectValue;
         const dispatch = [...dispatches].reverse().find(item => item.child === metadata.childID &&
           typeof time.created === "number" && time.created >= item.admittedAt);
-        if (!dispatch?.settled || !dispatch.terminal || !dispatch.child) continue;
-        const outcome = metadata.state === "completed" ? "succeeded" : metadata.state;
+        if (!dispatch?.settled || dispatch.retired || !dispatch.terminal || !dispatch.child) continue;
+        const outcome = NATIVE_TERMINAL[String(metadata.state)] ?? metadata.state;
         if (outcome !== dispatch.terminal) continue;
         const text = String(notification.text);
         if (!messages.some(message => object(message) && message.role === "user" &&
@@ -229,11 +254,13 @@ export class NativeBackgroundLifecycle {
     const parent = object(info) && typeof info.parentID === "string" ? info.parentID : sessionID;
     await this.serial(parent, async () => {
       const dispatches = await this.read(parent);
+      let changed = false;
       for (const dispatch of dispatches.filter(item => !item.settled)) {
         const current = this.owner?.(dispatch.callID);
-        if (current) dispatch.owner = current;
+        if (!current || isDeepStrictEqual(JSON.parse(JSON.stringify(current)), dispatch.owner)) continue;
+        dispatch.owner = current; changed = true;
       }
-      if (dispatches.length) await this.write(parent, dispatches);
+      if (changed) await this.write(parent, dispatches);
     });
   }
   private async reconcileInside(parent: string, dispatches: NativeBackgroundDispatch[]): Promise<void> {
@@ -301,16 +328,20 @@ export class NativeBackgroundLifecycle {
           dispatch.terminal = idle.outcome as NativeBackgroundDispatch["terminal"];
         }
       }
-      if (!dispatch.terminal && !this.context.session.log) {
-        // Native completion inboxes survive reload even when the child context was compacted.
+      if (!dispatch.terminal && dispatch.child) {
+        // The host's own completion of this Job, delivered to its parent. It survives reload, child
+        // compaction and a moved session, whose extra idle records make the child history ambiguous.
         const inboxes = this.context.session.inbox ? values(await this.context.session.inbox.list({ sessionID: parent })) : [];
         const parentHistory = [...values(await this.context.session.context({ sessionID: parent })), ...inboxes.map(item =>
           object(item.payload) ? { ...item, ...item.payload } : item)];
-        const inbox = [...parentHistory].reverse().find(item => item.type === "synthetic" && object(item.metadata) &&
-          item.metadata.source === "subagent" && item.metadata.childID === dispatch.child &&
-          object(item.time) && typeof item.time.created === "number" && item.time.created >= dispatch.admittedAt);
-        const state = inbox && object(inbox.metadata) ? inbox.metadata.state : undefined;
-        if (state === "succeeded" || state === "failed" || state === "interrupted") dispatch.terminal = state;
+        const prompt = promptIndex >= 0 ? history[promptIndex] : undefined;
+        const since = Math.max(dispatch.admittedAt, object(prompt?.time) && typeof prompt.time.created === "number" ? prompt.time.created : 0);
+        // The first completion after this prompt is this invocation's; later ones belong to later prompts.
+        const completion = parentHistory.filter(item => item.type === "synthetic" && object(item.metadata) &&
+          item.metadata.source === "subagent" && item.metadata.childID === dispatch.child && String(item.metadata.state) in NATIVE_TERMINAL &&
+          object(item.time) && typeof item.time.created === "number" && item.time.created >= since)
+          .sort((left, right) => Number((left.time as ObjectValue).created) - Number((right.time as ObjectValue).created))[0];
+        if (completion) dispatch.terminal = NATIVE_TERMINAL[String((completion.metadata as ObjectValue).state)];
       }
       if (!dispatch.terminal) continue;
       // A persisted execution event is not proof that an inline correction's
@@ -342,8 +373,8 @@ export class NativeBackgroundLifecycle {
         const metadata = object(item.metadata) ? item.metadata : {};
         const dispatch = [...dispatches].reverse().find(value => !value.settled && value.child === metadata.childID);
         if (dispatch && !this.context.session.log && metadata.source === "subagent" && typeof event.created === "number" && event.created >= dispatch.admittedAt &&
-            ["succeeded", "failed", "interrupted"].includes(String(metadata.state))) {
-          dispatch.terminal = metadata.state as NativeBackgroundDispatch["terminal"];
+            String(metadata.state) in NATIVE_TERMINAL) {
+          dispatch.terminal = NATIVE_TERMINAL[String(metadata.state)];
           await this.write(parent, dispatches);
         }
       }

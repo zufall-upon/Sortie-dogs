@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { missionReviewIndependent } from "../dist/core/operator-mission.js";
@@ -60,16 +60,32 @@ for (const mode of ["generated", "implicit", "cold", "legacy-cold"] as const) te
   } finally { await f.dispose(); }
 });
 
-test("independent Review continuation rejects a foreign native owner rather than all existing contexts", async () => {
+test("independent Review never resumes a foreign native owner named beside the generated Task", async () => {
   const f = await fixture();
   try {
     await initial(f);
     const review = await f.tool("root", "review_mission", { risk_tags: ["public-logic"], traces: ["Relevant new context; reuse the original Reviewer."] });
     f.agents.foreign = { agent: "dog-reviewer-v010", parentID: "other-root" };
-    await assert.rejects(f.before("root", "subagent", { ...f.task(review.task), sessionID: "foreign" }), /mission-review-task-required/);
+    // Changed prose is still not this Review's Task.
+    await assert.rejects(f.before("root", "subagent", { ...f.task(review.task), prompt: "Review this too", sessionID: "foreign" }), /mission-review-task-required/);
     assert.equal((await f.missions.required("root")).review!.callID, undefined);
+    const dispatch = await f.before("root", "subagent", { ...f.task(review.task), sessionID: "foreign" });
+    assert.equal(dispatch.input.sessionID, "author", "the retained owned Reviewer continues; the foreign session is never used");
     assert.equal((await f.ledger()).state.outstanding_reservations.length, 0);
   } finally { await f.dispose(); }
+});
+
+test("a Reviewer's scratch diagnostics do not turn its PASS into an author's opinion", async () => {
+  const f = await fixture();
+  try {
+    const { dispatch } = await initial(f, { keepReviewOpen: true });
+    await f.shell("author", "printf diagnostic > /dev/null; printf diagnostic > ../review-diagnostic.txt");
+    await assert.rejects(f.before("author", "shell", { command: "printf changed > result.txt" }), /mission-reviewer-readonly/);
+    const reviewing = await f.missions.required("root");
+    assert.equal(missionReviewIndependent(reviewing, "author"), true);
+    await f.finish(dispatch, "author", "PASS\nThe output matches the request.");
+    assert.equal((await f.missions.required("root")).review!.verdict, "PASS");
+  } finally { await rm(join(f.directory, "../review-diagnostic.txt"), { force: true }); await f.dispose(); }
 });
 
 for (const cold of [false, true]) test(`an active independent Review joins its original native call without overwriting the terminal: ${cold ? "cold" : "live"}`, async () => {
