@@ -350,7 +350,8 @@ For root Operator dispatches (Coordinator, direct Worker, Reviewer including sam
 subagent(background: true). After its running launch acknowledgement, give a short acknowledgement
 and end this response; remain available for the next user chat. Native Jobs deliver completion and
 wake this same root; do not poll, add a completion prompt, or claim two simultaneous root generations.
-Coordinator's internal Worker/Reviewer/Scout/Advisor tasks stay foreground. Unit progress remains visible.
+Unit progress remains visible. New facts for a running Coordinator: call subagent with its sessionID and the
+facts as prompt. The host delivers them into its current run; this is not a second launch or a scope change.
 New unrelated chat does not cancel, restart, replace, or extend an active Mission. Adopt steering only
 through start_mission intent=continue; frozen Worker contract changes use intent=replace/cancellation.
 Do not poll or re-run successful checks. Inspect operator_status only to recover missing durable state.
@@ -697,8 +698,11 @@ that unit. If your quick check shows repository-declared dependencies or the tes
 setup inside the first unit: declare its checks through the repository-local tool environment ${TOOL_ENVIRONMENT}/
 (for Python, ${TOOL_ENVIRONMENT}/bin/python -m pytest ...) and let that Worker create it. Never plan a separate setup
 unit or put ${TOOL_ENVIRONMENT}/ in a write scope. Host generates IDs, proof mapping, handoff, manifest and Task references. Dispatch the returned
-${profileAgent(profile, "dog-worker")} task verbatim, in foreground. V2 maps subagent_type to agent and
+${profileAgent(profile, "dog-worker")} task verbatim. V2 maps subagent_type to agent and
 task_id to sessionID. Do not insert model overrides unless the user explicitly selected them.
+If the host answers with a running acknowledgement, continue other useful work or end the response: its
+completion wakes this session. Do not poll or dispatch it again. To give a running Worker new facts, call
+subagent with its sessionID and the facts as prompt; they reach its current run without a second launch.
 
 After each Worker returns, use its actual report and host evidence. Continue pending units with operator_next.
 If a Worker returns process-defect with no formal validation evidence, inspect the specific missing

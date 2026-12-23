@@ -2606,7 +2606,8 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
               "If they belong to this work, add the path (dir/** for a directory) with expand_unit and rerun; otherwise leave them.";
             throw error;
           }
-          outside.push(absolute);
+          // Creating the parent directory of a declared output is part of writing that output.
+          if (!gitEntryScopes.some(scope => isWithin(absolute, scope.path))) outside.push(absolute);
         }
       }
       const named = git.flatMap(segment => segment.named);

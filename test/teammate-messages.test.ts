@@ -12,7 +12,7 @@ type ObjectValue = Record<string, any>;
 const unit = { title: "Write result", objective: "Write the requested result", read: ["check.mjs"], write: ["result.txt"], validation: ["node check.mjs"] };
 
 /** Public V2 adapter with the native subagent executor replaced by a recorder. */
-async function fixture(run: (f: ObjectValue) => Promise<void>) {
+async function fixture(run: (f: ObjectValue) => Promise<void>, hostActive = true) {
   await mkdir(resolve("_testenv"), { recursive: true });
   const directory = await mkdtemp(resolve("_testenv/teammate-"));
   const agents: Record<string, ObjectValue> = { root: { agent: "dog-operator" }, coordinator: { agent: "dogs-coordinator", parentID: "root" },
@@ -20,7 +20,8 @@ async function fixture(run: (f: ObjectValue) => Promise<void>) {
   const active: ObjectValue = {}, history: Record<string, ObjectValue[]> = {}, storage = new Map<string, unknown>();
   const notes: ObjectValue[] = [], launches: ObjectValue[] = [];
   const hooks = new Map<string, (event: ObjectValue) => Promise<void>>();
-  let subagent: ObjectValue = { execute: async (input: ObjectValue) => { launches.push(input); return { content: "launched", metadata: { sessionID: "worker", status: "running" } }; } };
+  // OpenCode 2.4 declares a structured result and rejects a tool that omits it.
+  let subagent: ObjectValue = { output: { type: "object" }, execute: async (input: ObjectValue) => { launches.push(input); return { content: "launched", metadata: { sessionID: "worker", status: "running" } }; } };
   let plugin!: ObjectValue, counter = 0;
   const registration = { dispose: async () => undefined };
   const cleanup = await createSortieDogsV2Plugin(async (input: any) => { plugin = await SortieDogsV010Plugin(input); return plugin as any; }).setup({
@@ -29,7 +30,7 @@ async function fixture(run: (f: ObjectValue) => Promise<void>) {
     tool: { transform: async (callback: any) => { callback({ add: () => undefined, update: (name: string, change: any) => { if (name === "subagent") change(subagent); } }); return registration; },
       hook: async (name: string, callback: any) => { hooks.set(name, callback); return registration; } },
     session: { get: async ({ sessionID }: any) => ({ id: sessionID, ...agents[sessionID] }), context: async ({ sessionID }: any) => history[sessionID] ?? [],
-      active: async () => active, list: async () => ({ data: [], cursor: {} }), prompt: async () => undefined,
+      ...(hostActive ? { active: async () => active } : {}), list: async () => ({ data: [], cursor: {} }), prompt: async () => undefined,
       synthetic: async (input: ObjectValue) => { notes.push(input); }, interrupt: async () => undefined, switchAgent: async () => undefined,
       switchModel: async () => undefined, hook: async (name: string, callback: any) => { hooks.set(name, callback); return registration; } },
     storage: { get: async (key: string) => storage.get(key), set: async (key: string, value: unknown) => { storage.set(key, structuredClone(value)); } },
@@ -71,6 +72,7 @@ test("coordinating sessions can inform a running teammate without another launch
   const budget = (await f.tool("operator_status", "root")).budget;
   const toWorker = await f.send("coordinator", { agent: "dog-worker-v010", description: "Extra facts", prompt: "既存テストは tests/old.py にもあるよ", sessionID: "worker" });
   assert.match(String(toWorker.content), /Delivered to the running teammate/);
+  assert.deepEqual(toWorker.output, { sessionID: "worker", status: "running", output: toWorker.content });
   const toCoordinator = await f.send("root", { agent: "dogs-coordinator", description: "Progress", prompt: "The external build finished", sessionID: "coordinator" });
   assert.match(String(toCoordinator.content), /Delivered to the running teammate/);
   assert.deepEqual(f.notes.map((item: ObjectValue) => [item.sessionID, item.delivery, item.resume]), [["worker", "steer", false], ["coordinator", "steer", false]]);
@@ -85,6 +87,14 @@ test("coordinating sessions can inform a running teammate without another launch
   assert.match(String(again.content), /already running/); assert.equal(f.notes.length, 2);
   assert.match(String((await f.send("root", f.native(started.task, "coordinator"))).content), /already running/);
 }));
+
+test("a host that gives plugins no session.active still delivers to the running teammate", async () => fixture(async f => {
+  // OpenCode 2.4.3 is such a host; reading the missing method as "finished" silently dropped every note there.
+  await running(f);
+  const sent = await f.send("coordinator", { agent: "dog-worker-v010", description: "Extra facts", prompt: "One more fact", sessionID: "worker" });
+  assert.match(String(sent.content), /Delivered to the running teammate/);
+  assert.deepEqual(f.notes.map((item: ObjectValue) => [item.sessionID, item.resume]), [["worker", false]]);
+}, false));
 
 test("a finished teammate is not woken; the caller is told the next useful action", async () => fixture(async f => {
   await running(f);

@@ -60,14 +60,17 @@ for (const mode of ["generated", "implicit", "cold", "legacy-cold"] as const) te
   } finally { await f.dispose(); }
 });
 
-test("independent Review continuation rejects a foreign native owner rather than all existing contexts", async () => {
+test("independent Review never resumes a foreign native owner named beside the generated Task", async () => {
   const f = await fixture();
   try {
     await initial(f);
     const review = await f.tool("root", "review_mission", { risk_tags: ["public-logic"], traces: ["Relevant new context; reuse the original Reviewer."] });
     f.agents.foreign = { agent: "dog-reviewer-v010", parentID: "other-root" };
-    await assert.rejects(f.before("root", "subagent", { ...f.task(review.task), sessionID: "foreign" }), /mission-review-task-required/);
+    // Changed prose is still not this Review's Task.
+    await assert.rejects(f.before("root", "subagent", { ...f.task(review.task), prompt: "Review this too", sessionID: "foreign" }), /mission-review-task-required/);
     assert.equal((await f.missions.required("root")).review!.callID, undefined);
+    const dispatch = await f.before("root", "subagent", { ...f.task(review.task), sessionID: "foreign" });
+    assert.equal(dispatch.input.sessionID, "author", "the retained owned Reviewer continues; the foreign session is never used");
     assert.equal((await f.ledger()).state.outstanding_reservations.length, 0);
   } finally { await f.dispose(); }
 });

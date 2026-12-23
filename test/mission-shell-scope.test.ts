@@ -45,6 +45,9 @@ test("a literal variable still yields the real destination for the record", posi
   assert.equal(estimatedShellCommand("a=one; a=two; touch $a"), "a=one; a=two; touch $a", "a reassigned variable stays unknown");
   assert.deepEqual(estimateShellWrites("shell", { command: "touch known.txt \"$unknown\"" }, f.root).paths, [join(f.root, "known.txt")],
     "one unknown destination does not hide the others");
+  const nested = await createWriteGate(await createProjectPaths(f.root), { version: "0.1.0", task_id: "unit-1", read: [], write: ["out/run/result.txt"], validation: [] }, f.root);
+  assert.deepEqual((await nested.missionShell("shell", { command: "mkdir -p out/run out/other" })).outside, [join(f.root, "out/other")],
+    "the parent directory of a declared output is not a scope note");
 }));
 
 test("a prohibited destination inside shell-run heredoc code stays visible, input data does not", posix, async () => fixture(async f => {

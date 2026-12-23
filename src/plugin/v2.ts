@@ -50,7 +50,7 @@ interface V2ToolEditor {
     options?: { codemode: boolean };
     execute(input: unknown, context: JsonObject): Promise<JsonObject>;
   }): void;
-  update?(id: string, update: (tool: { execute(input: unknown, context: JsonObject): Promise<JsonObject> }) => void): void;
+  update?(id: string, update: (tool: { output?: unknown; execute(input: unknown, context: JsonObject): Promise<JsonObject> }) => void): void;
 }
 
 interface V2AgentInfo extends JsonObject {
@@ -742,6 +742,7 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
         ...rules.slice(shipped.start + shipped.rules.length)];
     });
   });
+  const activeSessions = owningServiceSessionActive();
   await context.tool.transform(editor => {
     // Task.model is for explicit per-task choices. Defaults remain structured in the registry
     // and are applied at the first child prompt if the host inherited its parent's model.
@@ -750,20 +751,24 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
       tool.execute = async (input, execution) => {
         const value = record(input) ? { ...input } : {};
         const joined = hooks.nativeTaskJoin?.(String(execution.id ?? ""));
-        if (joined?.note !== undefined) {
-          // Never wake a finished child: its unit is settled by its own terminal, not by this message.
-          const active = context.session.active ? await context.session.active() : undefined;
-          const running = record(active) && Object.hasOwn(record(active.data) ? active.data : active, joined.sessionID);
-          if (running && joined.note) await context.session.synthetic({ sessionID: joined.sessionID, delivery: "steer", resume: false,
-            description: "Note from the coordinating session", metadata: { source: "sortie-team-note" },
-            text: `SORTIE_TEAM_NOTE: information for your current unit from its coordinating session. Scope, acceptance and ownership are unchanged.\n${joined.note}` });
-          return { content: running ? joined.note ? "Delivered to the running teammate; it continues in the same context and its original Task still reports the result."
-            : "This Task is already running; it continues in the same context and reports its own result. Do not dispatch it again."
-            : "Not delivered: this teammate has already finished. Read operator_status for its recorded result, then continue with retry_mission_unit or plan_units.",
+        if (joined) {
+          let running = (joined.status ?? "running") === "running", content = joined.output ?? "Joined the existing native Reviewer; it continues in the same context.";
+          if (joined.note !== undefined) {
+            // Never wake a finished child: its unit is settled by its own terminal, not by this message.
+            // Not every host gives plugins session.active; the owning service answers there. Without either, resume:false still wakes nobody.
+            const active = await (context.session.active ? context.session.active() : activeSessions()).catch(() => undefined);
+            if (record(active)) running = Object.hasOwn(record(active.data) ? active.data : active, joined.sessionID);
+            if (running && joined.note) await context.session.synthetic({ sessionID: joined.sessionID, delivery: "steer", resume: false,
+              description: "Note from the coordinating session", metadata: { source: "sortie-team-note" },
+              text: `SORTIE_TEAM_NOTE: information for your current unit from its coordinating session. Scope, acceptance and ownership are unchanged.\n${joined.note}` });
+            content = !running ? "Not delivered: this teammate has already finished. Read operator_status for its recorded result, then continue with retry_mission_unit or plan_units."
+              : joined.note ? "Delivered to the running teammate; it continues in the same context and its original Task still reports the result."
+                : "This Task is already running; it continues in the same context and reports its own result. Do not dispatch it again.";
+          }
+          // Hosts that declare a structured result reject one without it, and the reverse.
+          return { content, ...(tool.output === undefined ? {} : { output: { sessionID: joined.sessionID, status: "running", output: content } }),
             metadata: { sessionID: joined.sessionID, status: running ? "running" : "completed", joinedCallID: joined.callID, joined: true } };
         }
-        if (joined) return { content: joined.output ?? "Joined the existing native Reviewer; it continues in the same context.",
-          metadata: { sessionID: joined.sessionID, status: joined.status ?? "running", joinedCallID: joined.callID, joined: true } };
         const coordinator = value.agent === "dogs-coordinator";
         const missionRole = coordinator || typeof value.agent === "string" && /^(?:dog-worker|dog-luna-worker|dog-reviewer)(?:-v010)?$/u.test(value.agent);
         if (!missionRole || typeof execution.progress !== "function") return execute(value, execution);

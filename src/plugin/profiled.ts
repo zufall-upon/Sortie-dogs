@@ -427,8 +427,9 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       return unit && correction ? { root, mission, run, unit, correction } : undefined;
     }
     async function ownedReviewer(root: string, mission: OperatorMission, id: string): Promise<boolean> {
-      const who = await identity(id);
-      return who.role === "dog-reviewer" && who.parent === (mission.coordinator ?? root);
+      // A deleted, mistyped or unreadable conversation cannot be continued; its owner is not a reason to stop.
+      const who = await identity(id).catch(() => undefined);
+      return who?.role === "dog-reviewer" && who.parent === (mission.coordinator ?? root);
     }
     async function restoreReviewAuthorship(root: string, mission: OperatorMission, id: string): Promise<OperatorMission> {
       // An inline correction admission can end without any implementation: the
@@ -535,7 +536,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
               !record(execution) || execution.active !== false || execution.queued !== false ||
               execution.terminal !== "failed" && execution.exactIdle !== true ||
               typeof execution.correctionGeneration !== "number" ||
-              last.some(message => record(message.info) && message.info.role === "user") ||
+              last.some(message => record(message.info) && message.info.role === "user" &&
+                !(Array.isArray(message.parts) && message.parts.some(part => record(part) && part.synthetic === true))) ||
               !record(failure?.info) || !failure.info.error || !record(failure.info.time) ||
               typeof failure.info.time.completed !== "number" || failure.info.time.completed > native.time.idle ||
               failure.info.time.completed < inline.inlineReview.admittedAt ||
@@ -5662,6 +5664,10 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             const reconciled = await reconcileReview(root, mission);
             const review = reconciled.mission.review;
             reviewIdentity = missionReviewIdentity(reconciled.mission);
+            // An unusable conversation named beside the generated Task does not change which Review it is.
+            if (typeof args.task_id === "string" && review?.task && review.mode !== "self-recheck" && args.task_id !== review.task.task_id &&
+                !reconciled.active && !reconciled.mission.authorContinuation?.reviewerQuote && args.prompt === missionReviewTask(reconciled.mission).prompt &&
+                (!missionReviewIndependent(reconciled.mission, args.task_id) || !await ownedReviewer(root, reconciled.mission, args.task_id))) delete args.task_id;
             const reviewerID = args.task_id ?? review?.task?.task_id ?? (review?.child &&
               (review.mode === "self-recheck" || missionReviewIndependent(reconciled.mission, review.child)) &&
               await ownedReviewer(root, reconciled.mission, review.child) ? review.child : undefined);
@@ -5672,7 +5678,9 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             }
             if (reconciled.active && review?.child && request.callID !== review.callID &&
                 (reviewerID === undefined || reviewerID === review.child)) {
-              taskJoins.set(request.callID, { sessionID: review.child, callID: review.callID! });
+              const generated = [review.task?.prompt, reconciled.mission.review?.task && missionReviewTask(reconciled.mission).prompt];
+              taskJoins.set(request.callID, { sessionID: review.child, callID: review.callID!,
+                ...(typeof args.prompt === "string" && args.prompt.trim() && !generated.includes(args.prompt) ? { note: args.prompt } : {}) });
               return;
             }
             if (review?.child && review.callID && missionReviewAccepted(review) &&
