@@ -59,6 +59,22 @@ test("deleting existing out-of-scope contents needs the path named first; scratc
   await assert.rejects(f.shell("rm -rf user"), /deletes existing contents outside the unit's write scope.*expand_unit/);
   await assert.rejects(f.shell("target=user; rm -rf \"$target\""), /deletes existing contents/);
   assert.deepEqual(await f.shell("rm -rf src/old && rm -rf missing-directory"), ["missing-directory"]);
+  await assert.rejects(f.shell("rm user/own.txt"), /deletes existing contents outside the unit's write scope.*expand_unit/, "one regular file is just as gone");
+  // Diagnostics the author left behind after the unit was bound are its own to clean up.
+  await new Promise(wait => setTimeout(wait, 50));
+  await mkdir(join(f.root, "scratch")); await writeFile(join(f.root, "debug.log"), "mine\n");
+  assert.deepEqual(await f.shell("rm -rf scratch debug.log"), ["scratch", "debug.log"]);
+}));
+
+test("Git checks follow the directory the command moved to", posix, async () => fixture(async f => {
+  const nested = join(f.root, "nested"), git = (...args: string[]) => exec("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", ...args], { cwd: nested });
+  await mkdir(nested); await git("init", "--quiet"); await writeFile(join(nested, "theirs.txt"), "user edit\n"); await git("add", "theirs.txt");
+  const swept = /would also take 1 change\(s\) outside this unit: .*nested\/theirs\.txt/;
+  for (const command of ["cd nested && git commit -m mine", "pushd nested; git commit -m mine; popd", "(cd ./nested && git commit -m mine)"]) await assert.rejects(f.shell(command), swept, command);
+  await f.shell("(cd nested && git status) && git commit -m mine"); await f.shell("cd nested && cd - && git commit -m mine");
+  // The same tracking keeps an author's own relative path from being read as somebody else's.
+  await writeFile(join(f.root, "src/a.ts"), "changed\n");
+  assert.deepEqual(namedGitAdds("shell", { command: "cd src && git add a.ts && git commit -m mine" }, f.root), [join(f.root, "src/a.ts")]);
 }));
 
 test("a commit takes the author's named files and never sweeps up the user's own changes", posix, async () => fixture(async f => {

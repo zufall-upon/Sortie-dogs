@@ -6207,7 +6207,10 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         if ((!ownership && !await rootFor(id)) || ownTools.has(request.tool)) return;
         if (!ownership && successful && (observed.unresolved || observed.paths.length > 0)) {
           const root = await rootFor(id);
-          if (root && await missions.read(root)) await missions.update(root, mission => {
+          // A Reviewer's diagnostics outside the candidate are not authorship. A changed candidate also stales the Review itself.
+          const diagnostic = root !== undefined && isShellTool(request.tool) && (await identity(id)).role === "dog-reviewer" &&
+            !await directExecution(id) && !await reviewerCorrection(id) && !await writesReviewCandidate(root, request.tool, args);
+          if (root && !diagnostic && await missions.read(root)) await missions.update(root, mission => {
             mission.sourceAuthors = [...new Set([...(mission.sourceAuthors ?? []), id])];
           });
         }

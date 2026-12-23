@@ -315,6 +315,7 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
   const canonicalRoot = await realpath(projectRoot);
   const scratchExcluded = binding ? snapshotScratchExclusion(binding) : () => false;
   const controlExcluded = binding ? snapshotControlExclusion(projectRoot, binding) : () => false;
+  const declared = new Set(paths.map(path => resolve(path)));
   const visit = async (absolute: string, ancestors: ReadonlySet<string> = new Set(), projectArtifacts = false,
     physical = absolute): Promise<boolean> => {
     if (excluded.some(root => !outside(root, absolute))) return true;
@@ -339,6 +340,12 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
       if (relativeTarget === ".." || relativeTarget.startsWith("../") || isAbsolute(relativeTarget)) {
         entries.push([scoped, `symlink:${link}`, targetMetadata.isFile()
           ? createHash("sha256").update(await readFile(target)).digest("hex") : `target-outside-project:${target}`]);
+        // A scope that names this link declares what is behind it as input, like the same directory declared directly.
+        if (targetMetadata.isDirectory() && declared.has(resolve(absolute))) {
+          const artifacts = await declaredArtifacts([target], 0, { reportOutsideLinks: true }).catch(() => undefined);
+          if (!artifacts) return false;
+          entries.push([scoped, "target-contents", goalFingerprint({ entries: artifacts.entries })]);
+        }
         return true;
       }
       if (targetMetadata.isDirectory()) {

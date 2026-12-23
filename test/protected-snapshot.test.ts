@@ -918,6 +918,17 @@ test("operation output creation preserves input identity but input changes do no
   assert.equal(await operationInputSnapshot(root, pinned.binding), undefined);
 }));
 
+test("a declared input directory that links outside the project keeps its files in the evidence", async () => fixture(async root => {
+  const inputs = await mkdtemp(resolve("_testenv/linked-inputs-"));
+  try {
+    await writeFile(join(inputs, "input.txt"), "first"); await symlink(inputs, join(root, "inputs"), "dir");
+    const pinned = await pin(root, ["inputs/**"]);
+    assert.deepEqual(await refreshProtectedSnapshot(root, pinned.binding), { source: pinned.source, candidate: pinned.candidate });
+    await writeFile(join(inputs, "input.txt"), "second");
+    assert.notEqual((await refreshProtectedSnapshot(root, pinned.binding))!.source, pinned.source, "a changed linked input cannot keep old evidence");
+  } finally { await rm(inputs, { recursive: true, force: true }); }
+}));
+
 test("project-local tool dependency directory symlinks remain verifiable, and outward links pin their own identity", async () => fixture(async root => {
   await mkdir(join(root, ".sortie-env/node_modules/pkg"), { recursive: true });
   await writeFile(join(root, ".sortie-env/node_modules/pkg/index.js"), "first");

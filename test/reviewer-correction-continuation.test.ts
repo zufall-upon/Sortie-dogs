@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { missionReviewIndependent } from "../dist/core/operator-mission.js";
@@ -73,6 +73,19 @@ test("independent Review never resumes a foreign native owner named beside the g
     assert.equal(dispatch.input.sessionID, "author", "the retained owned Reviewer continues; the foreign session is never used");
     assert.equal((await f.ledger()).state.outstanding_reservations.length, 0);
   } finally { await f.dispose(); }
+});
+
+test("a Reviewer's scratch diagnostics do not turn its PASS into an author's opinion", async () => {
+  const f = await fixture();
+  try {
+    const { dispatch } = await initial(f, { keepReviewOpen: true });
+    await f.shell("author", "printf diagnostic > /dev/null; printf diagnostic > ../review-diagnostic.txt");
+    await assert.rejects(f.before("author", "shell", { command: "printf changed > result.txt" }), /mission-reviewer-readonly/);
+    const reviewing = await f.missions.required("root");
+    assert.equal(missionReviewIndependent(reviewing, "author"), true);
+    await f.finish(dispatch, "author", "PASS\nThe output matches the request.");
+    assert.equal((await f.missions.required("root")).review!.verdict, "PASS");
+  } finally { await rm(join(f.directory, "../review-diagnostic.txt"), { force: true }); await f.dispose(); }
 });
 
 for (const cold of [false, true]) test(`an active independent Review joins its original native call without overwriting the terminal: ${cold ? "cold" : "live"}`, async () => {

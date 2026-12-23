@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, win32 } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import { promisify } from "node:util";
 
 import { RelativePathError, normalizeManifestPath, normalizeManifestScope, normalizeRelativePath } from "../core/path.js";
@@ -1880,17 +1881,29 @@ function gitSegments(command: string, workdir: string): GitSegment[] {
   const text = estimatedShellCommand(command);
   const { masked } = scanShellSyntax(text, "posix");
   const result: GitSegment[] = [];
-  let start = 0;
+  let start = 0, cwd = workdir, previous = workdir;
+  const outer: string[] = [];
   for (const boundary of [...masked.matchAll(/&&|\|\||[;|&\n(){}]/gu), { index: text.length, 0: "" }]) {
     const tokens = (text.slice(start, boundary.index).match(/(?:[^\s'"\\]|\\.|'[^']*'|"(?:\\.|[^"])*")+/gu) ?? [])
       .map(token => token.replace(/'([^']*)'|"((?:\\.|[^"])*)"/gu, (_all, single, double) => single ?? double));
     start = boundary.index + boundary[0].length;
+    const segmentDirectory = cwd;
+    if (["cd", "pushd", "popd"].includes(tokens[0] ?? "")) {
+      const target = tokens.slice(1).find(token => token === "-" || !token.startsWith("-"));
+      // A computed destination stays an estimate: the last directory known from the command itself.
+      const next = target === "-" || tokens[0] === "popd" ? previous
+        : target === undefined || /[$`*?]/u.test(target) ? cwd : resolve(cwd, target.replace(/^~(?=\/|$)/u, homedir()));
+      previous = cwd; cwd = next;
+    }
+    // A subshell's directory ends with it.
+    if (boundary[0] === "(") outer.push(cwd);
+    else if (boundary[0] === ")" && outer.length) cwd = outer.pop()!;
     let index = 0;
     while (index < tokens.length && (/^[A-Za-z_]\w*=/u.test(tokens[index]!) ||
       ["env", "time", "command", "exec", "nice", "-p"].includes(basename(tokens[index]!)))) index++;
     // An explicit alternate index never touches what the user has staged.
     if (!/^git(?:\.exe)?$/u.test(basename(tokens[index] ?? "")) || tokens.slice(0, index).some(token => token.startsWith("GIT_INDEX_FILE="))) continue;
-    let directory = workdir;
+    let directory = segmentDirectory;
     for (index++; index < tokens.length && tokens[index]!.startsWith("-"); index++) {
       if (tokens[index] === "-C") directory = resolve(directory, tokens[++index] ?? ".");
       else if (tokens[index] === "-c") index++;
@@ -2584,6 +2597,7 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
     // Preserve existing staged paths and caller prohibitions in the prospective union.
     await assertWritePaths?.([...callerPaths]);
   };
+  const openedAt = Date.now(), scratch = [tmpdir(), "/tmp"].map(path => resolve(path));
   return {
     checkPath,
     async missionShell(tool, args, assertWritePaths) {
@@ -2600,8 +2614,9 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
         try { await checkPath(path); }
         catch (error) {
           if (!(error instanceof WriteDeniedError)) throw error;
-          if (extracted.removedPaths?.includes(index) && (/[*?\[]/u.test(path) ||
-              await lstat(absolute).then(value => value.isDirectory(), () => false))) {
+          // Whatever appeared since this unit was bound is its own scratch; older contents are somebody's.
+          if (extracted.removedPaths?.includes(index) && (/[*?\[]/u.test(path) || await lstat(absolute).then(value =>
+              value.birthtimeMs < openedAt && (value.isDirectory() || !scratch.some(root => isWithin(root, absolute) && !isWithin(root, project.root))), () => false))) {
             error.message = `Write denied for "${safePath(path)}": this deletes existing contents outside the unit's write scope. ` +
               "If they belong to this work, add the path (dir/** for a directory) with expand_unit and rerun; otherwise leave them.";
             throw error;
