@@ -278,7 +278,7 @@ ${scoutDiscoveryPolicy(profileAgent(profile, "dog-scout"))}
    existing changes. For the same scope and validation, use ${profile.toolPrefix}retry_mission_unit,
    then ${profile.toolPrefix}start_direct_unit to correct and formally validate here when you already
    have the useful context; delegate its Worker only when useful. For a changed scope or command, use
-   ${profile.toolPrefix}plan_units with executor: "self", a concrete reason and one corrective unit.
+   ${profile.toolPrefix}plan_units with executor: "self" and one corrective unit.
    Finish direct work with ${profile.toolPrefix}finish_direct_unit; its actual native checks are formal
    evidence, with the same source freshness and Review requirements. Reviewer FINDINGS
      can reuse ${profile.toolPrefix}repair_review to recover useful native Reviewer/context if it
@@ -731,9 +731,7 @@ ${OPERATION_GUIDE}
 ${scoutDiscoveryPolicy(profileAgent(profile, "dog-scout"))}
 Advisor is optional for one material decision; its Task starts with a standalone line
 \`strategy_trigger: material-uncertainty\` (or one of ${STRATEGY_TRIGGERS.join(" | ")}).
-Put the question on the next line, never after the trigger, even in Japanese. If admission rejects
-the header, correct and redispatch this same consultation once before proceeding with that decision;
-do not investigate runtime policy or bounce the question to Operator. Use your existing evidence
+Put the question on the next line. The host completes a missing or misspelled header. Use your existing evidence
 and ask a bounded question in the user's language; do not send generic exploratory delegations.
 If the user explicitly requested Advisor input before a decision, do not treat it as optional.
 Actual Advisor/Scout dispatches are recorded in operator_status with their trigger/code, bounded question,
@@ -742,10 +740,9 @@ evidence makes consultation unnecessary, record the role and concise skip reason
 ${profile.toolPrefix}skip_mission_consultation. Record only meaningful considered skips, not a generic
 "not needed" for each unit. This is observation only: it neither requires consultation nor adds approval.
 
-After a Mission Worker returns a host-classified failed declared validation (not a Task launch error, contract
-defect, cancellation, or unknown outcome), you may call ${profile.toolPrefix}retry_mission_unit once for that unit.
-It reuses the exact scope, acceptance and validation under the ordinary cumulative budget. If that same normal
-remediation then fails the same declared validation and native termination/writer release are confirmed, you may
+After a unit failed its validation or its Worker ended without a usable result, call
+${profile.toolPrefix}retry_mission_unit to continue it: same scope, acceptance and validation, bounded only by the
+cumulative budget. If a remediation fails the same declared validation again and native termination/writer release are confirmed, you may
 call ${profile.toolPrefix}rescue_mission_unit once. The host records the Astra model actually selected, or a
 specific non_rescue reason; do not expose or substitute the legacy sortie_execute_terminal_rescue capability.
 Rescue is still a normal current-Mission Worker dispatch: its declared validation must pass, then the existing

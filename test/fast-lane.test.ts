@@ -20,7 +20,8 @@ test("review verification retains lineage identity and restores completed host h
   const initial = "review_phase: initial\ncanonical_validation_exit: 0\nrisk_tags: [security]\ncandidate_id: logical-candidate\nrevision: old";
   const verification = initial.replace("initial", "verification").replace("revision: old", "revision: new");
   lane.beforeTool("review-lineage", "task", { subagent_type: "dog-reviewer", prompt: initial });
-  assert.throws(() => lane.beforeTool("review-lineage", "task", { subagent_type: "dog-reviewer", prompt: verification.replace("logical-candidate", "new-source-hash") }), /Preserve the initial candidate_id/);
+  assert.doesNotThrow(() => lane.beforeTool("review-lineage", "task", { subagent_type: "dog-reviewer", prompt: verification.replace("logical-candidate", "new-source-hash") }),
+    "a verification label without an earlier initial review is still an independent look");
   lane.beginTurn("review-lineage", false);
   assert.equal(lane.hasReviewLineage("review-lineage", verification), false);
   lane.restoreReviewLineage("review-lineage", verification, [initial.replace("logical-candidate", "unrelated")]);
@@ -28,54 +29,6 @@ test("review verification retains lineage identity and restores completed host h
   lane.restoreReviewLineage("review-lineage", verification, [initial]);
   assert.equal(lane.hasReviewLineage("review-lineage", verification), true);
   assert.doesNotThrow(() => lane.beforeTool("review-lineage", "task", { subagent_type: "dog-reviewer", prompt: verification }));
-});
-
-test("MobAds reviewer rejection explains evidence and phase together before any review is spent", () => {
-  const lane = new FastLaneController(); lane.beginTurn("mobads-review", false);
-  const request = (tags: string, phase: string) => ({ subagent_type: "dog-reviewer", prompt:
-    `review_phase: ${phase}\ncanonical_validation_exit: 0\nrisk_tags: [${tags}]\ncandidate_id: candidate-mobads-review` });
-  assert.throws(() => lane.beforeTool("mobads-review", "task", request("concurrency, process-lifecycle, security", "SourceReview")), error => {
-    assert.ok(error instanceof FastLaneDeniedError);
-    assert.equal(error.code, "REVIEW_EVIDENCE_REQUIRED");
-    assert.match(error.message, /review_phase: <initial \| verification \| final>/);
-    assert.match(error.message, /risk_tags: \[nonempty subset of/);
-    return true;
-  });
-  assert.throws(() => lane.beforeTool("mobads-review", "task", request("concurrency, security", "SourceReview")), error => {
-    assert.ok(error instanceof FastLaneDeniedError);
-    assert.equal(error.code, "REVIEW_PHASE_INVALID");
-    return true;
-  });
-  assert.doesNotThrow(() => lane.beforeTool("mobads-review", "task", request("concurrency, security", "initial")));
-});
-
-test("Vibe scout header refusal carries its repair and preserves a corrected dispatch", () => {
-  const lane = new FastLaneController(); lane.beginTurn("vibe", false);
-  assert.throws(() => lane.beforeTool("vibe", "task", { subagent_type: "dog-scout", prompt: "Inspect the API boundary" }), error => {
-    assert.ok(error instanceof FastLaneDeniedError);
-    assert.equal(error.code, "SCOUT_GAP_REQUIRED");
-    assert.match(error.message, /missing_evidence_code: <manifest \| validation \| owner-risk>/);
-    return true;
-  });
-  assert.doesNotThrow(() => lane.beforeTool("vibe", "task", {
-    subagent_type: "dog-scout", prompt: "missing_evidence_code: manifest\nIdentify the exact editable files for the accepted API boundary.",
-  }));
-});
-
-test("MobAds missing and invented advisor headers explain the canonical repair without spending a consultation", () => {
-  const lane = new FastLaneController();
-  lane.beginTurn("mobads", false);
-  for (const prompt of ["Read-only architecture advice", "advisor_trigger: material-architecture-question\nRead-only architecture advice"]) {
-    assert.throws(() => lane.beforeTool("mobads", "task", { subagent_type: "dog-advisor", prompt }), error => {
-      assert.ok(error instanceof FastLaneDeniedError);
-      assert.equal(error.code, "ADVISOR_TRIGGER_REQUIRED");
-      assert.match(error.message, /strategy_trigger: <architecture-choice \| cross-boundary-tradeoff \| material-uncertainty>/);
-      return true;
-    });
-  }
-  assert.doesNotThrow(() => lane.beforeTool("mobads", "task", {
-    subagent_type: "dog-advisor", prompt: "strategy_trigger: architecture-choice\nRead-only architecture advice",
-  }));
 });
 
 test("Japanese prose attached to a known Advisor trigger is separated before dispatch without an extra consultation", () => {
@@ -87,9 +40,6 @@ test("Japanese prose attached to a known Advisor trigger is separated before dis
   const second = { subagent_type: "dog-advisor", prompt: "strategy_trigger: architecture-choice。  別の設計上の質問。" };
   assert.doesNotThrow(() => lane.beforeTool("mission", "task", second));
   assert.equal(second.prompt, "strategy_trigger: architecture-choice\n別の設計上の質問。");
-  assert.throws(() => lane.beforeTool("mission", "task", {
-    subagent_type: "dog-advisor", prompt: "strategy_trigger: invented。日本語で答えて。",
-  }), (error: unknown) => error instanceof FastLaneDeniedError && error.code === "ADVISOR_TRIGGER_REQUIRED");
 });
 
 function expectDenial(action: () => void, code: FastLaneDeniedError["code"]): void {
@@ -224,75 +174,6 @@ test("worker resume rejects a different child with the same task identity", () =
   );
 });
 
-test("scout requires a concrete gap and remains available after earlier scouts and workers", () => {
-  const lane = new FastLaneController();
-  lane.beginTurn("root", false);
-  expectDenial(
-    () => lane.beforeTool("root", "task", { subagent_type: "dog-scout", prompt: "inspect" }),
-    "SCOUT_GAP_REQUIRED",
-  );
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-scout",
-    prompt: "missing_evidence_code: validation",
-  });
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-scout",
-    prompt: "missing_evidence_code: manifest",
-  });
-  lane.beforeTool("root", "task", worker);
-  assert.equal(lane.manualCompactionForbidden("root"), true);
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-scout",
-    prompt: "missing_evidence_code: owner-risk",
-  });
-});
-
-test("review dispatch requires canonical PASS and recognized risk tags", () => {
-  const lane = new FastLaneController();
-  lane.beginTurn("root", false);
-  const review = {
-    subagent_type: "dog-reviewer",
-    prompt: "review_phase: initial\ncanonical_validation_exit: 0\nrisk_tags: [write-gate, concurrency]",
-  };
-  expectDenial(
-    () => lane.beforeTool("root", "task", {
-      subagent_type: "dog-reviewer",
-      prompt: "review_phase: initial\ncanonical_validation_exit: 1\nrisk_tags: [write-gate]",
-    }),
-    "REVIEW_EVIDENCE_REQUIRED",
-  );
-  lane.beforeTool("root", "task", review);
-  assert.doesNotThrow(() => lane.beforeTool("root", "task", review));
-  lane.beforeTool("root", "task", {
-    ...review,
-    prompt: `${review.prompt}\nfallback_retry: true`,
-  }, { consultationFallbackAuthorized: true });
-  const verification = {
-    subagent_type: "dog-reviewer",
-    prompt: "review_phase: verification\ncanonical_validation_exit: 0\nrisk_tags: [write-gate, concurrency]",
-  };
-  lane.beforeTool("root", "task", verification);
-  expectDenial(
-    () => lane.beforeTool("root", "task", {
-      ...review,
-      prompt: `${review.prompt}\nfallback_retry: true`,
-    }),
-    "REVIEW_PHASE_INVALID",
-  );
-  assert.doesNotThrow(() => lane.beforeTool("root", "task", verification));
-  lane.beforeTool("root", "task", {
-    ...verification,
-    prompt: `${verification.prompt}\nfallback_retry: true`,
-  }, { consultationFallbackAuthorized: true });
-  expectDenial(
-    () => lane.beforeTool("root", "task", {
-      ...verification,
-      prompt: `${verification.prompt}\nfallback_retry: true`,
-    }),
-    "REVIEW_LIMIT",
-  );
-});
-
 test("review dispatch accepts public API privacy and transaction risks", () => {
   const lane = new FastLaneController();
   lane.beginTurn("root", false);
@@ -325,10 +206,10 @@ test("materially revised and unchanged verification artifacts retain their linea
     subagent_type: "dog-reviewer",
     prompt: `review_phase: final\n${evidence}`,
   });
-  expectDenial(() => lane.beforeTool("root", "task", {
+  assert.doesNotThrow(() => lane.beforeTool("root", "task", {
     subagent_type: "dog-reviewer",
     prompt: `review_phase: initial\n${evidence}\nartifact_revision: alternate-initial`,
-  }), "REVIEW_PHASE_INVALID");
+  }));
   lane.beforeTool("root", "task", {
     subagent_type: "dog-reviewer",
     prompt: `review_phase: verification\n${evidence}\nartifact_revision: r1`,
@@ -373,109 +254,6 @@ test("unstarted Reviewer dispatch and same-context continuation need no prompt r
   assert.doesNotThrow(() => lane.beforeTool("root", "task", verification));
   assert.deepEqual(lane.snapshotWorkerAccounting("root"), accounting, "read-only review consumes no implementation slot");
   assert.equal(continuation.prompt, initial.prompt);
-});
-
-test("typed evidence fields reject duplicates, case changes, and unbracketed risks", () => {
-  const invalidPrompts = [
-    "missing_evidence_code: manifest\nmissing_evidence_code: validation",
-    "Missing_Evidence_Code: manifest",
-  ];
-  for (const [index, prompt] of invalidPrompts.entries()) {
-    const lane = new FastLaneController();
-    lane.beginTurn(`scout-${index}`, false);
-    expectDenial(
-      () => lane.beforeTool(`scout-${index}`, "task", { subagent_type: "dog-scout", prompt }),
-      "SCOUT_GAP_REQUIRED",
-    );
-  }
-
-  for (const [index, riskLine] of [
-    "risk_tags: write-gate",
-    "risk_tags: [write-gate, write-gate]",
-    "risk_tags: [write-gate,]",
-  ].entries()) {
-    const lane = new FastLaneController();
-    lane.beginTurn(`review-${index}`, false);
-    expectDenial(
-      () => lane.beforeTool(`review-${index}`, "task", {
-        subagent_type: "dog-reviewer",
-        prompt: `review_phase: initial\ncanonical_validation_exit: 0\n${riskLine}`,
-      }),
-      "REVIEW_EVIDENCE_REQUIRED",
-    );
-  }
-});
-
-test("Advisor accepts a new question with the same trigger and child without resetting duplicate controls", () => {
-  const lane = new FastLaneController();
-  lane.beginTurn("root", false);
-  const first = { subagent_type: "dog-advisor", task_id: "same-advisor", prompt:
-    "strategy_trigger: material-uncertainty\nCandidate: fixture\nQuestion: What should be inspected after the build setup failed?" };
-  const next = { ...first, prompt:
-    "strategy_trigger: material-uncertainty\nCandidate: fixture\nQuestion: After the corrected build passed, a new runtime observation disagrees with the checker. Which explanation is supported?" };
-  lane.beforeTool("root", "task", first);
-  lane.beforeTool("root", "task", next);
-  for (const request of [first, next]) {
-    expectDenial(() => lane.beforeTool("root", "task", request), "CONSULTATION_RETRY_INVALID");
-    const retry = { ...request, prompt: `${request.prompt}\nfallback_retry: true` };
-    expectDenial(() => lane.beforeTool("root", "task", retry), "CONSULTATION_RETRY_UNAUTHORIZED");
-    lane.beforeTool("root", "task", retry, { consultationFallbackAuthorized: true });
-    expectDenial(() => lane.beforeTool("root", "task", retry, { consultationFallbackAuthorized: true }), "ADVISOR_LIMIT");
-  }
-  expectDenial(() => lane.beforeTool("root", "task", { ...next, prompt: "Question without a strategy trigger" }), "ADVISOR_TRIGGER_REQUIRED");
-});
-
-test("advisor requires a strategy trigger while plugin-owned compaction bypasses fast-lane", () => {
-  const lane = new FastLaneController();
-  lane.beginTurn("root", false);
-  assert.equal(lane.manualCompactionForbidden("root"), true);
-  assert.equal(lane.terminalInstructionRequired("root"), false);
-  lane.beforeTool("root", "sortie_compact_and_continue", {});
-  expectDenial(
-    () => lane.beforeTool("root", "task", { subagent_type: "dog-advisor", prompt: "question" }),
-    "ADVISOR_TRIGGER_REQUIRED",
-  );
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-advisor",
-    prompt: "strategy_trigger: architecture-choice",
-  });
-  assert.equal(lane.terminalInstructionRequired("root"), true);
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-advisor",
-    prompt: "strategy_trigger: material-uncertainty",
-  });
-  expectDenial(
-    () => lane.beforeTool("root", "task", {
-      subagent_type: "dog-advisor",
-      prompt: "strategy_trigger: architecture-choice\nfallback_retry: true",
-    }),
-    "CONSULTATION_RETRY_UNAUTHORIZED",
-  );
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-advisor",
-    prompt: "strategy_trigger: material-uncertainty\nfallback_retry: true",
-  }, { consultationFallbackAuthorized: true });
-  lane.beforeTool("root", "task", {
-    subagent_type: "dog-advisor",
-    prompt: "strategy_trigger: architecture-choice\nfallback_retry: true",
-  }, { consultationFallbackAuthorized: true });
-  expectDenial(
-    () => lane.beforeTool("root", "task", {
-      subagent_type: "dog-advisor",
-      prompt: "strategy_trigger: architecture-choice\nfallback_retry: true",
-    }),
-    "ADVISOR_LIMIT",
-  );
-  lane.beforeTool("root", "task", worker);
-  lane.beforeTool("root", "sortie_compact_and_continue", {});
-  expectDenial(
-    () => lane.beforeTool("root", "compact_and_continue", {}),
-    "MANUAL_COMPACTION_FORBIDDEN",
-  );
-  lane.beforeTool("root", "read", {});
-  lane.forget("root");
-  assert.equal(lane.manualCompactionForbidden("root"), false);
-  expectDenial(() => lane.beforeTool("root", "task", worker), "TURN_STATE_REQUIRED");
 });
 
 test("a cold synthetic resume is fail-closed until a real turn", () => {
@@ -531,4 +309,55 @@ test("unknown and missing Task roles are denied", () => {
     "ROLE_FORBIDDEN",
   );
   expectDenial(() => lane.beforeTool("root", "task", { prompt: "work" }), "ROLE_FORBIDDEN");
+});
+
+test("consultations complete a missing or unknown routing header instead of refusing the question", () => {
+  const lane = new FastLaneController();
+  lane.beginTurn("root", false);
+  const accounting = lane.snapshotWorkerAccounting("root");
+  for (const [role, prompt, header] of [
+    ["dog-scout", "Inspect the API boundary", /^missing_evidence_code: manifest\nInspect the API boundary$/u],
+    ["dog-scout", "missing_evidence_code: manifest\nmissing_evidence_code: validation\nWhich?", /^missing_evidence_code: manifest\nWhich\?$/u],
+    ["dog-advisor", "この設計でいい？", /^strategy_trigger: material-uncertainty\nこの設計でいい？$/u],
+    ["dog-advisor", "strategy_trigger: invented\nQuestion", /^strategy_trigger: material-uncertainty\nQuestion$/u],
+    ["dog-reviewer", "Read this diff", /^review_phase: initial\nRead this diff$/u],
+    ["dog-reviewer", "review_phase: SourceReview\nrisk_tags: write-gate\nRead", /^review_phase: initial\nrisk_tags: write-gate\nRead$/u],
+  ] as const) {
+    const args = { subagent_type: role, prompt: prompt as string };
+    lane.beforeTool("root", "task", args);
+    assert.match(args.prompt, header);
+  }
+  assert.deepEqual(lane.snapshotWorkerAccounting("root"), accounting, "read-only consultation uses no implementation slot");
+});
+
+test("a repeated consultation is the caller's choice, and known headers stay verbatim", () => {
+  const lane = new FastLaneController();
+  lane.beginTurn("root", false);
+  const prompt = "strategy_trigger: architecture-choice\nQuestion";
+  for (let count = 0; count < 4; count++) {
+    const args = { subagent_type: "dog-advisor", prompt };
+    lane.beforeTool("root", "task", args);
+    assert.equal(args.prompt, prompt);
+  }
+  assert.equal(lane.terminalInstructionRequired("root"), true);
+});
+
+test("unit capacity can be granted while an earlier worker marker is still in flight", () => {
+  const lane = new FastLaneController();
+  lane.beginTurn("root", false);
+  lane.beforeTool("root", "task", worker);
+  assert.doesNotThrow(() => lane.grantSerialUnits("root", 2));
+  expectDenial(() => lane.beforeTool("root", "task", worker), "WORKER_LIMIT");
+});
+
+test("plugin-owned compaction bypasses fast-lane while manual compaction stays closed", () => {
+  const lane = new FastLaneController();
+  lane.beginTurn("root", false);
+  assert.equal(lane.manualCompactionForbidden("root"), true);
+  lane.beforeTool("root", "sortie_compact_and_continue", {});
+  expectDenial(() => lane.beforeTool("root", "compact_and_continue", {}), "MANUAL_COMPACTION_FORBIDDEN");
+  lane.beforeTool("root", "read", {});
+  lane.forget("root");
+  assert.equal(lane.manualCompactionForbidden("root"), false);
+  expectDenial(() => lane.beforeTool("root", "task", worker), "TURN_STATE_REQUIRED");
 });

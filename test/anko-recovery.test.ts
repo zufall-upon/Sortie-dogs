@@ -204,25 +204,30 @@ test("nested Coordinator Worker binds its registered native validation to the ro
   assert.equal((await f.tool("review_mission", { risk_tags: [] }, "coordinator")).status, "skipped-low-risk");
 }));
 
-test("a registered check reports an unavailable source binding before execution and can recover", async () => fixture(async f => {
+test("a check over a dangling link still runs, and its evidence expires once the link is repaired", async () => fixture(async f => {
   await f.start();
   await f.dispatch();
   await rm(join(f.directory, "result.txt"));
   await symlink(join(f.directory, "missing-target"), join(f.directory, "result.txt"));
-  await assert.rejects(f.hooks["tool.execute.before"]({ tool: "bash", sessionID: "worker", callID: "unbound-check" },
-    { args: { command: "node check.mjs" } }), /mission-validation-snapshot-unavailable/);
-  assert.deepEqual((await f.runtime.required("root")).units[0].validationRegistration.checks, []);
+  const args = { command: "node check.mjs" };
+  await f.hooks["tool.execute.before"]({ tool: "bash", sessionID: "worker", callID: "dangling-check" }, { args });
+  await f.hooks["tool.execute.after"]({ tool: "bash", sessionID: "worker", callID: "dangling-check", args },
+    { output: "PASS", metadata: { exit: 0, status: "completed" } });
+  const dangling = (await f.runtime.required("root")).units[0].validationRegistration.checks[0];
+  assert.equal(dangling.callID, "dangling-check");
   await rm(join(f.directory, "result.txt"));
   await writeFile(join(f.directory, "result.txt"), "fixed\n");
+  assert.notEqual((await refreshProtectedSnapshot(f.directory, dangling.binding))?.candidate, dangling.candidate, "the repaired file is a new candidate");
   await f.validate();
-  assert.equal((await f.runtime.required("root")).units[0].validationRegistration.checks[0].fresh, true);
+  const latest = (await f.runtime.required("root")).units[0].validationRegistration.checks.at(-1);
+  assert.notEqual(latest.callID, "dangling-check"); assert.equal(latest.fresh, true);
   await f.finish();
   assert.equal((await f.runtime.required("root")).units[0].status, "succeeded");
 }));
 
 test("registered shell check replans and continues a Worker in a shared-clone linked worktree", async () => fixture(async f => {
   const origin = join(f.directory, "origin"), repository = join(f.directory, "repository"), checkout = join(f.directory, "checkout");
-  const fixtureRoot = join(f.directory, "fixture-p"), sentinel = join(fixtureRoot, "started"), broken = join(fixtureRoot, "broken");
+  const fixtureRoot = join(f.directory, "fixture-p"), sentinel = join(fixtureRoot, "started");
   await mkdir(join(origin, "tools"), { recursive: true }); await mkdir(fixtureRoot);
   await exec("git", ["init", "--quiet"], { cwd: origin });
   await writeFile(join(origin, "input.txt"), "expected\n");
@@ -257,26 +262,21 @@ test("registered shell check replans and continues a Worker in a shared-clone li
   await f.hooks["tool.execute.after"]({ tool: "read", sessionID: "worker", callID: "handoff-read" }, { output: await readFile(first.handoffPath, "utf8") });
   assert.equal((await f.tool("bind_write_gate", { project_root: f.directory, manifest_path: first.manifestPath }, "worker")).status, "bound");
   const originalMission = await f.missions.required("root"), missionID = originalMission.id;
-  await symlink(join(f.directory, "missing"), broken);
   const args = { command, workdir: checkout };
-  await assert.rejects(f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "rejected-check" }, { args }),
-    /mission-validation-snapshot-unavailable:.*source-or-candidate-unavailable/);
-  await assert.rejects(readFile(sentinel), { code: "ENOENT" }, "the actual command has not started");
+  await assert.rejects(readFile(sentinel), { code: "ENOENT" }, "the first Worker ends before its check starts");
   assert.deepEqual((await f.runtime.required("root")).units[0].validationRegistration.checks, []);
   f.history.coordinator = [{ info: { role: "assistant", sessionID: "coordinator" }, parts: [{ type: "tool", tool: "task", callID: "worker-call",
     state: { status: "completed", input: task.args, metadata: { sessionId: "worker" } } }] }];
   f.agents.worker.outcome = "succeeded";
   await f.hooks["tool.execute.after"]({ tool: "task", sessionID: "coordinator", callID: "worker-call" },
-    { output: "Binding rejected before validation", metadata: { sessionId: "worker" } });
+    { output: "Ended before validation", metadata: { sessionId: "worker" } });
   const failed = await f.tool("operator_status");
   assert.equal(failed.units[0].status, "failed");
   assert.equal(failed.units[0].result_class, "process-defect");
   assert.equal(failed.budget.consumed_units, 1);
-  await assert.rejects(f.tool("retry_mission_unit", { unit_id: "unit-1" }, "coordinator"), /operator-mission-normal-remediation-unavailable/);
   await assert.rejects(f.tool("finish_direct_unit", {}, "coordinator"), /mission-direct-unit-not-running/);
-  await rm(broken); await writeFile(join(fixtureRoot, "result.txt"), "retained result\n");
-  const next = await f.tool("plan_units", { units: [scope],
-    reason: "Continue after repairing the unavailable source binding" }, "coordinator");
+  await writeFile(join(fixtureRoot, "result.txt"), "retained result\n");
+  const next = await f.tool("plan_units", { units: [scope] }, "coordinator");
   assert.ok(next.task, JSON.stringify(next));
   const continuedMission = await f.missions.required("root"), continuedRun = await f.runtime.required("root");
   assert.equal(continuedMission.id, missionID);
@@ -529,17 +529,15 @@ test("native literal shell files reconcile before execution in the same Task wit
   assert.equal((await f.tool("operator_status")).completion.ready, true);
 }));
 
-test("literal shell reconciliation preserves prohibitions, Git ambiguity and uninferred path boundaries", async () => fixture(async f => {
+test("literal shell reconciliation preserves prohibitions, existing out-of-scope contents and unrelated changes", async () => fixture(async f => {
   await f.start(); const { unit } = await f.dispatch();
   await mkdir(join(f.directory, "unscoped-directory"));
   const before = await f.runtime.required("root"), manifest = await readFile(unit.manifestPath, "utf8");
   for (const [command, error] of [
     ["rm forbidden.txt", /mission-explicit-write-prohibition/],
     ["printf x > .git/config", /operator-control-write-forbidden/],
-    ["printf x > extra.txt; git add .", /write denied/iu],
-    ['printf x > "$OUTPUT"', /manifest write scope/],
-    ["rm -rf unscoped-directory", /manifest write scope/],
-    [`printf x > ${join(f.directory, "../outside.txt")}`, /write denied/iu],
+    ["rm -rf unscoped-directory", /deletes existing contents outside the unit's write scope/],
+    ["git add -A && git commit -m sweep", /would also take \d+ change\(s\) outside this unit/],
   ] as const) {
     await assert.rejects(f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: command }, { args: { command } }), error);
     assert.equal(await readFile(unit.manifestPath, "utf8"), manifest, command);
@@ -681,7 +679,8 @@ test("scope update persistence failure rolls back manifest, handoff and binding 
 }));
 
 test("prelaunch scope rejection recovers the SAME operation once across history, rebind and cold reload", async () => fixture(async f => {
-  const command = "$root=(Get-Location).Path; $d=Join-Path $root 'fixture-output'; New-Item -ItemType Directory -Path $d";
+  const command = "rm -r -- fixture-output"; // Deleting existing out-of-scope contents still needs the path named first.
+  await mkdir(join(f.directory, "fixture-output"));
   f.agents.worker.time = { created: Date.now() };
   await f.tool("start_mission", { requirements: ["Create the synthetic directory once", "Do not write forbidden.txt"],
     prohibited_write: ["forbidden.txt"], kind: "operation", execution: { commands: [command], directory: f.directory } });
@@ -695,8 +694,8 @@ test("prelaunch scope rejection recovers the SAME operation once across history,
     await assert.rejects(f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID }, { args }), pattern);
     state.status = "error"; state.error = "host refused before launch"; state.time.end = Date.now();
   };
-  await deny("prelaunch-1", /manifest write scope/);
-  await deny("prelaunch-2", /repeated-command/);
+  await deny("prelaunch-1", /write scope/);
+  await deny("prelaunch-2", /repeated-command.*add the path .* with expand_unit/);
   let packet = await f.tool("operator_status");
   assert.equal(packet.acceptance_summary.operation.status, "not-started");
   assert.equal(packet.acceptance_summary.operation.observations.length, 2);
@@ -709,7 +708,7 @@ test("prelaunch scope rejection recovers the SAME operation once across history,
   await f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "native-once" }, { args });
   // The gate admits the unchanged native input; the unit fixture uses an actual local
   // directory mutation. The real CLI probe separately runs this PowerShell command.
-  await mkdir(join(f.directory, "fixture-output"));
+  await rm(join(f.directory, "fixture-output"), { recursive: true });
   await assert.rejects(f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "duplicate" }, { args }), /already-admitted/);
   packet = await coldTool("operator_status");
   assert.equal(packet.acceptance_summary.operation.status, "running", "missing result cannot authorize another launch");
@@ -723,7 +722,8 @@ test("prelaunch scope rejection recovers the SAME operation once across history,
 
 for (const evidence of ["tool-envelope", "exit", "pid", "shellID", "output", "process-running", "changed-input", "changed-timeout", "late-process", "late-input"] as const)
 test(`prelaunch scope refusal tolerates concurrent status but retains process contradictions: ${evidence}`, async () => fixture(async f => {
-  const command = "$d='fixture-output'; New-Item -ItemType Directory -Path $d";
+  const command = "rm -r -- fixture-output";
+  await mkdir(join(f.directory, "fixture-output"));
   f.agents.worker.time = { created: Date.now() };
   await f.tool("start_mission", { requirements: ["Create one directory"], kind: "operation",
     execution: { commands: [command], directory: f.directory } });
@@ -786,7 +786,7 @@ test(`prelaunch scope refusal tolerates concurrent status but retains process co
     const retry = () => retryHooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "after-poll" }, { args });
     if (evidence === "tool-envelope") {
       await retry();
-      await mkdir(join(f.directory, "fixture-output"));
+      await rm(join(f.directory, "fixture-output"), { recursive: true });
       await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: "worker", callID: "after-poll" }, { output: "created", metadata: { exit: 0 } });
       assert.equal((await f.tool("operator_status")).acceptance_summary.operation.status, "executed");
     } else await assert.rejects(retry(), /already-admitted/);
@@ -795,7 +795,8 @@ test(`prelaunch scope refusal tolerates concurrent status but retains process co
 }));
 
 test("pre-admission status cannot spend a call, while durable host admission remains run-once", async () => fixture(async f => {
-  const command = "$d='fixture-output'; New-Item -ItemType Directory -Path $d";
+  const command = "rm -r -- fixture-output";
+  await mkdir(join(f.directory, "fixture-output"));
   f.agents.worker.time = { created: Date.now() };
   await f.tool("start_mission", { requirements: ["Create one directory"], kind: "operation",
     execution: { commands: [command], directory: f.directory } });
@@ -817,7 +818,7 @@ test("pre-admission status cannot spend a call, while durable host admission rem
   const cold = await f.create();
   await assert.rejects(cold["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "polled-retry" }, { args }), /already-admitted/);
   await assert.rejects(cold["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID: "another-call" }, { args }), /already-admitted/);
-  await mkdir(join(f.directory, "fixture-output"));
+  await rm(join(f.directory, "fixture-output"), { recursive: true });
   await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: "worker", callID: "polled-retry" }, { output: "created", metadata: { exit: 0 } });
   assert.equal((await f.tool("operator_status")).acceptance_summary.operation.status, "executed");
 }));
@@ -894,9 +895,10 @@ test(`operation admission refuses unavailable history and recovers without repla
 
 test("denial identity changes only with effective scope; no-op and rolled-back expansion preserve the refusal", async () => fixture(async f => {
   await f.start(); const { unit } = await f.dispatch();
-  const command = "$d=Unknown-Expression; New-Item -ItemType Directory -Path $d";
+  const command = "rm -r -- fixture-output";
+  await mkdir(join(f.directory, "fixture-output"));
   const invoke = (callID: string) => f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "worker", callID }, { args: { command } });
-  await assert.rejects(invoke("initial"), /manifest write scope/);
+  await assert.rejects(invoke("initial"), /write scope/);
   await f.tool("expand_unit", { unit_id: "unit-1", paths: ["result.txt"], reason: "Already covered" }, "worker");
   await assert.rejects(invoke("no-op"), /repeated-command/);
   const prototype = OperatorRuntime.prototype as any, save = prototype.save;
@@ -919,7 +921,8 @@ test("denial identity changes only with effective scope; no-op and rolled-back e
 for (const evidence of ["error-text-only", "contradictory-exit", "wrong-call"] as const)
 test(`prelaunch recovery never infers non-execution from ${evidence}`, async () => fixture(async f => {
   f.agents.worker.time = { created: Date.now() };
-  const command = "$d='fixture-output'; New-Item -ItemType Directory -Path $d";
+  const command = "rm -r -- fixture-output";
+  await mkdir(join(f.directory, "fixture-output"));
   await f.tool("start_mission", { requirements: ["Create one directory"], kind: "operation", execution: { commands: [command], directory: f.directory } });
   await f.dispatch();
   const args = { command, workdir: f.directory }, start = Date.now();

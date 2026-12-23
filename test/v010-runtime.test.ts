@@ -824,7 +824,7 @@ function oldRoleAsset(name: "dog-operator" | "dogs-coordinator"): string {
     .replace(/Cancellation does not close[\s\S]*?unrelated historical contracts\.\n/u, "")
     .replace(/Use sortie_v010_cancel_operator to stop an active grant before changing its scope, following an explicit\noperator-acceptance-remediation-required replacement action, or performing the bounded awaiting-acceptance\nreason=review-blocking replacement above\./u,
       "Use sortie_v010_cancel_operator to stop an active grant before changing its scope.")
-    .replace(/Every advisor Task must include exactly one standalone line:[\s\S]*?just to repair this header\.\n\n/u, "")
+    .replace(/Every advisor Task must include exactly one standalone line:[\s\S]*?a question for its header\.\n\n/u, "")
     .replace(/^description: .*$/m, oldDescription)
      .replace(/^model: openai\/gpt-6-luna$/m, "model: openai/gpt-6-astra")
     .replace(/^variant: max$/m, "variant: high")

@@ -362,6 +362,32 @@ export function missionSelfRecheckReport(text: string, source: string, hostBound
   } catch { return undefined; }
 }
 
+type MissionOperationObservation = MissionExecution["observations"][number];
+
+/** Our own before-hook refused this call, so the host never started it. Any process evidence wins over the receipt. */
+export function missionOperationNeverStarted(item: MissionOperationObservation): boolean {
+  return item.outcome === "not-started" && item.prelaunchRejection?.source === "host-before-hook" && !item.conflicting &&
+    !item.nativeProcessObserved && item.exit === undefined && !item.shellID;
+}
+
+/** A finished process with a known nonzero exit is a result to correct, not a reason to forbid another run. */
+export function missionOperationFailedTerminally(item: MissionOperationObservation): boolean {
+  return item.outcome === "execution-failed" && !item.conflicting && !!item.completedAt && item.exit !== undefined && item.exit !== 0;
+}
+
+/** Only a live, unknown, conflicting or already successful run can be duplicated by launching again. */
+export function missionOperationBlocksLaunch(item: MissionOperationObservation): boolean {
+  return !missionOperationNeverStarted(item) && !missionOperationFailedTerminally(item);
+}
+
+/** An unavailable history matters only while the selected call could still have started a process. */
+export function missionOperationRecoveryUnresolved(execution: MissionExecution): boolean {
+  if (!execution.recovery) return false;
+  const selected = execution.recoverCall;
+  return !selected || !execution.observations.some(item => item.sessionID === selected.sessionID &&
+    item.callID === selected.callID && missionOperationNeverStarted(item));
+}
+
 export function missionExecutionStatus(mission: OperatorMission): "not-required" | "not-started" | "recovery-unavailable" | "recovery-blocked" | "running" | "execution-failed" | "executed" {
   if (mission.kind !== "operation") return "not-required";
   const execution = mission.execution;
@@ -383,7 +409,7 @@ export function missionExecutionStatus(mission: OperatorMission): "not-required"
   if (latest.some(item => item?.conflicting || item && ["completed", "error"].includes(item.status ?? "") &&
       !["executed", "execution-failed", "not-started"].includes(item.outcome ?? ""))) return "recovery-blocked";
   if (latest.some(item => item && !item.completedAt)) return "running";
-  if (execution.recovery && latest.some(item => !item || item.outcome === "not-started")) return "recovery-unavailable";
+  if (missionOperationRecoveryUnresolved(execution) && latest.some(item => !item || item.outcome === "not-started")) return "recovery-unavailable";
   if (latest.some(item => !item || !["executed", "execution-failed"].includes(item.outcome ?? ""))) return "not-started";
   if (latest.some(item => item?.outcome === "execution-failed" || (item && (item.status === "error" || item.exit !== 0)))) return "execution-failed";
   return "executed";
@@ -525,7 +551,7 @@ export function missionOperationInputHash(tool: string, command: string, directo
 export function missionExecutionRecoveryAction(mission: OperatorMission): string | undefined {
   if (missionExecutionStatus(mission) === "recovery-blocked") return "An admitted operation has missing or contradictory terminal evidence. Preserve existing observations; inspect the same native call's shell/progress and recover its actual result. " +
     "Do not replay or rerun the operation. Report the actual recovery blocker if its result remains unknown.";
-  if (!mission.execution?.recovery || missionExecutionComplete(mission)) return undefined;
+  if (!mission.execution || !missionOperationRecoveryUnresolved(mission.execution) || missionExecutionComplete(mission)) return undefined;
   return "Native operation history could not be read. Preserve existing observations; inspect the admitted session's existing shell/progress or restore the history reader. " +
     "Do not replay or rerun the operation. Report the actual recovery blocker if history remains unavailable.";
 }
@@ -1070,8 +1096,10 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
     same.acceptance_indices = [...new Set([...same.acceptance_indices, ...unit.acceptance_indices])];
     same.validation = [...same.validation, ...unit.validation];
   }
-  const uncovered = mission.requirements.filter((_, i) => !units.some(unit => unit.acceptance_indices.includes(i)));
-  if (uncovered.length) throw new Error(`mission-uncovered: ${uncovered.map(item => item.id).join(", ")}; retain all requirements in the unit plan`);
+  // An omitted R ID is bookkeeping, not a reason to refuse useful work. The last unit carries the
+  // remainder, exactly as a sole unit already does; Operator still compares every requirement.
+  const uncovered = mission.requirements.flatMap((_, i) => units.some(unit => unit.acceptance_indices.includes(i)) ? [] : [i]);
+  if (uncovered.length) units.at(-1)!.acceptance_indices = [...units.at(-1)!.acceptance_indices, ...uncovered];
   return parseOperatorPlan({ schema_version: "0.1", acceptance,
     acceptance_proof: acceptance.map((_, i) => units.filter(unit => unit.acceptance_indices.includes(i)).map(unit => unit.id)),
     source_refs: mission.requests.map(item => `user:${item.id}`),
@@ -1259,10 +1287,10 @@ export function missionPacket(mission: OperatorMission, run?: OperatorState, inc
       : run?.phase === "awaiting-decision" ? (run.units.some(unit => unit.dispatchDenial)
         ? "Coordinator: inspect units[].dispatch_denial before changing the plan. Correct only its diagnosed cause; do not repeat an unchanged refused Task or replan for a host-state mismatch. Report an unresolved runtime mismatch with the loaded runtime identity; preserve requirements and cumulative spend."
         : run.units.some(unit => unit.status === "failed" && unit.resultClass === "acceptance" && unit.failure?.outcome === "fail" && !unit.normalRemediationUsed)
-          ? `Coordinator: one exact declared validation failed. Reconcile the ${run.units.some(unit => unit.status === "failed" && unit.resultClass === "acceptance" && unit.failure?.outcome === "fail" && !unit.normalRemediationUsed && unit.directExecution) ? "settled direct execution" : "returned Worker"} and cumulative budget, then call retry_mission_unit once for that unit before replanning. This preserves the same scope and acceptance.`
+          ? `Coordinator: one exact declared validation failed. Reconcile the ${run.units.some(unit => unit.status === "failed" && unit.resultClass === "acceptance" && unit.failure?.outcome === "fail" && !unit.normalRemediationUsed && unit.directExecution) ? "settled direct execution" : "returned Worker"} and cumulative budget, then call retry_mission_unit for that unit; it keeps the same scope and acceptance. Use plan_units instead when the plan itself should change.`
           : run.units.some(unit => unit.status === "failed" && unit.resultClass === "acceptance" && unit.failure?.outcome === "fail" && unit.normalRemediationUsed && !unit.terminalRescue)
-            ? "Coordinator: the one ordinary remediation failed the declared validation again. If its native terminal, writer release, exact candidate and cumulative budget permit, call rescue_mission_unit once; inspect and report a non_rescue reason, then continue ordinary correction within budget. Rescue does not bypass validation, review or root acceptance."
-            : "Coordinator: correct the cause and call plan_units with the remaining work and all requirements; budget is cumulative.")
+            ? "Coordinator: the one ordinary remediation failed the declared validation again. If its native terminal, writer release, exact candidate and cumulative budget permit, call rescue_mission_unit once; on non_rescue continue with retry_mission_unit or plan_units within budget. Rescue does not bypass validation, review or root acceptance."
+            : "Coordinator: correct the cause, then continue the ended unit with retry_mission_unit (same scope) or call plan_units with the remaining work and all requirements; budget is cumulative.")
       : run?.phase === "awaiting-acceptance" && !operationComplete
         ? `Requested operation is ${operationStatus}. Continue the actual operation or report its blocker; auxiliary checks and review disposition cannot complete it.`
       : run?.phase === "awaiting-acceptance" ? (reviewAccepted

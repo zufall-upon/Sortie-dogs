@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, readdir, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { RUNTIME_ASSET_VERSION } from "../asset-version.js";
@@ -88,6 +89,8 @@ import {
   createWriteGate,
   describeUnclassifiedCommand,
   extractWritePaths,
+  estimateShellWrites,
+  namedGitAdds,
   bootstrapWritePaths,
   isGitMutation,
   isKnownReadOnlyTool,
@@ -584,6 +587,8 @@ interface BindingPin {
 
 interface ActiveSessionState {
   deniedSignatures: Set<string>;
+  /** Out-of-scope outputs already mentioned to this author. */
+  reportedOutside?: Set<string>;
   expiresAt: number;
   inFlightCalls: Set<string>;
   parallel: "none" | "valid" | "invalid";
@@ -1655,6 +1660,10 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
   const hostGoalEndOperations = new Map<string, Promise<void>>();
   const validationJoinWaiters = new Map<string, { sessionID: string; controller: AbortController }>();
   const settledPassNotices = new Map<string, { readonly sessionID: string; readonly command: string }>();
+  /** Registered checks that ran without a source binding; surfaced with their own native result. */
+  const unboundValidationNotices = new Map<string, string>();
+  /** Known outputs that a Mission shell wrote outside its recorded scope; shown once beside the native result. */
+  const outsideScopeNotices = new Map<string, readonly string[]>();
   const goalValidationDefects = new Set<string>();
   const goalDeclarationAuthority = new Map<string, string>();
   const liveUserTurnAuthority = new Map<string, string>();
@@ -2165,7 +2174,9 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
       // A registered native check without a start-time source binding cannot
       // become formal evidence later. Surface the failure before the potentially
       // expensive command runs instead of silently discarding its result.
-      if (correction) throw new Error(`mission-validation-snapshot-unavailable: cannot bind the registered check to its current source and candidate (${snapshotReason})`);
+      // The check still runs: its real result is worth more than a refusal. It cannot become
+      // formal evidence without a start-time binding, so say that beside the native output.
+      if (correction) unboundValidationNotices.set(toolInput.callID, snapshotReason);
       return;
     }
     const dockerWorkspace = admittedSnapshot.binding.docker_workspace;
@@ -2199,7 +2210,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
       authorization.rootSessionID, toolInput.sessionID, rawCommand);
     const current = committed ? await refreshProtectedSnapshot(authorization.projectRoot, admittedSnapshot.binding) : admittedSnapshot;
     if (!current) {
-      if (correction) throw new Error("mission-validation-snapshot-unavailable: cannot refresh the registered check after commit");
+      if (correction) unboundValidationNotices.set(toolInput.callID, "snapshot-refresh-after-commit-unavailable");
       return;
     }
     const snapshot = { ...admittedSnapshot, ...current };
@@ -6658,6 +6669,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
     expiredSessions.delete(sessionID);
     activeSessions.set(sessionID, {
       deniedSignatures: existing?.deniedSignatures ?? new Set<string>(),
+      ...(existing?.reportedOutside ? { reportedOutside: existing.reportedOutside } : {}),
       expiresAt: now + ACTIVE_SESSION_CACHE.ttlMilliseconds,
       inFlightCalls: existing?.inFlightCalls ?? new Set<string>(),
       parallel: existing?.parallel === "valid" ? "valid" : parallel,
@@ -7897,6 +7909,18 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
         return;
       }
       await recordHostGoalEnd(toolInput, output);
+      const unboundReason = toolInput.callID === undefined ? undefined : unboundValidationNotices.get(toolInput.callID);
+      if (unboundReason !== undefined) {
+        unboundValidationNotices.delete(toolInput.callID!);
+        output.output = `${String(output.output ?? "")}\n\nSORTIE_VALIDATION_UNBOUND: this native result is real but was not recorded as formal evidence ` +
+          `(mission-validation-snapshot-unavailable: ${unboundReason}). Narrow the unit's read/write scope to its actual inputs with plan_units, then run it once more only if formal evidence is still needed.`;
+      }
+      const outsidePaths = toolInput.callID === undefined ? undefined : outsideScopeNotices.get(toolInput.callID);
+      if (outsidePaths !== undefined) {
+        outsideScopeNotices.delete(toolInput.callID!);
+        output.output = `${String(output.output ?? "")}\n\nSORTIE_SCOPE_NOTE: this ran normally; ${outsidePaths.slice(0, 3).map(path => safePath(path)).join(", ")}` +
+          `${outsidePaths.length > 3 ? ` and ${outsidePaths.length - 3} more` : ""} is outside the unit's recorded write scope. Use expand_unit only if it is a deliverable to review.`;
+      }
       // A completed host question is a new user-interaction boundary, just like chat input.
       // It authorizes one subsequent typed declaration; it does not itself grant budget or clear a stop.
       if (toolInput.tool === "question" && toolInput.sessionID !== undefined &&
@@ -8184,8 +8208,6 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
             handoffValue(handoffEntries(String(output.args.prompt ?? "")), ["task_id"]) ?? "") === true;
         const implementationDispatch = taskRole !== undefined && (IMPLEMENTATION_AGENTS.has(taskRole) || correctionDispatch);
         const role = consultationAgent(taskRole);
-        const consultationFallbackAuthorized = role !== undefined &&
-          consultationRetries.get(consultationRetryKey(toolInput.sessionID, role))?.phase === "pending";
         let parallelWorkerAuthorized = false;
         let parallelWorkerAlreadyBound = false;
         let reservedParallelDescriptor: ParallelDispatchDescriptor | undefined;
@@ -8524,7 +8546,6 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
           await input.runtimeBridge?.ownsMissionParallelDispatch?.(toolInput.sessionID, toolInput.callID, missionTaskID) === true;
         const resumedWorkerSessionID = fastLane.beforeTool(toolInput.sessionID, toolInput.tool, accountingArgs, {
           readonlyDiagnosisAuthorized: readonlyDiagnosis,
-          consultationFallbackAuthorized,
           parallelWorkerAlreadyBound,
           parallelWorkerAuthorized,
           missionParallelWorkerAuthorized,
@@ -8648,8 +8669,12 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
           if (relativeWrite !== undefined) throw new WriteDeniedError("parallel-relative-path", relativeWrite);
         }
         const missionWorker = await input.runtimeBridge?.allowsInvestigativeShell?.(toolInput.sessionID) === true;
+        // A Mission unit's scope is an estimate that the host keeps up to date; it is not a shell
+        // permission. Only native file tools and read-only units use the exact path gate.
+        const missionShell = missionWorker && ["bash", "shell"].includes(toolInput.tool);
         if (missionWorker) {
-          const extracted = extractWritePaths(toolInput.tool, output.args, input.directory);
+          const extracted = missionShell ? estimateShellWrites(toolInput.tool, output.args, input.directory)
+            : extractWritePaths(toolInput.tool, output.args, input.directory);
           if (extracted.paths.length) await input.runtimeBridge?.assertMissionWrite?.(toolInput.sessionID, extracted.paths);
           const nativeFile = /^(?:write|edit)(?:$|[_-])/iu.test(toolInput.tool) || /patch/iu.test(toolInput.tool);
           const nativeShell = ["bash", "shell"].includes(toolInput.tool) && authorization!.writeScopes.length > 0;
@@ -8676,6 +8701,40 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
             if (missing.length) await expandMissionWriteGate(toolInput.sessionID, missing);
           }
         }
+        if (missionShell) {
+          const current = sessionAuthorizations.get(toolInput.sessionID)!;
+          const named: string[] = [];
+          if (current.writeScopes.length) for (const path of namedGitAdds(toolInput.tool, output.args, input.directory)) {
+            // The author named these files for a commit, which records them as this unit's output.
+            if (!await current.gate.checkPath(path).then(() => true, () => false)) named.push(path);
+          }
+          if (named.length) {
+            await input.runtimeBridge?.assertMissionWrite?.(toolInput.sessionID, named);
+            await expandMissionWriteGate(toolInput.sessionID, [...new Set(named)].map(path => {
+              const local = relative(authorization!.projectRoot, path).replaceAll("\\", "/");
+              return local === ".." || local.startsWith("../") || isAbsolute(local) ? path : local;
+            }));
+          }
+          const { outside } = await sessionAuthorizations.get(toolInput.sessionID)!.gate.missionShell(toolInput.tool, output.args,
+            paths => input.runtimeBridge?.assertMissionWrite?.(toolInput.sessionID, paths) ?? Promise.resolve());
+          for (const [owner, held] of sessionAuthorizations) {
+            if (owner !== toolInput.sessionID && !held.suspended && outside.length && writeScopesOverlap(outside, held.writeScopes)) {
+              throw new Error(`mission-scope-update-writer-conflict:${owner}`);
+            }
+          }
+          const scratch = [tmpdir(), "/tmp"].map(path => `${resolve(path)}${sep}`);
+          const visible = [...new Set(outside)].filter(path => !scratch.some(directory => path.startsWith(directory)));
+          if (visible.length && !current.writeScopes.length) {
+            const error = new WriteDeniedError("manifest-scope", visible[0]!);
+            error.message += " This unit declared write: []. Use expand_unit with the output path if the request needs it.";
+            throw error;
+          }
+          const reported = activeState ? activeState.reportedOutside ??= new Set<string>() : new Set<string>();
+          const fresh = visible.filter(path => !reported.has(path));
+          for (const path of fresh) reported.add(path);
+          if (fresh.length && toolInput.callID) outsideScopeNotices.set(toolInput.callID, fresh);
+          return;
+        }
         await (sessionAuthorizations.get(toolInput.sessionID)?.gate ?? gate).check(toolInput, output,
           { investigativeShell: ["bash", "shell"].includes(toolInput.tool) && missionWorker,
             assertWritePaths: paths => input.runtimeBridge?.assertMissionWrite?.(toolInput.sessionID, paths) ?? Promise.resolve() });
@@ -8694,7 +8753,9 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
         if (activeSession === undefined) throw error;
         const denied = activeSession.deniedSignatures;
         if (denied.has(signature)) {
-          throw new WriteDeniedError("repeated-denial", "<repeated-command>", { cause: error });
+          const repeated = new WriteDeniedError("repeated-denial", "<repeated-command>", { cause: error });
+          repeated.message += ` Cause: ${error.message}`; // The way out matters most on the second attempt.
+          throw repeated;
         }
         if (denied.size >= SESSION_DENIAL_LIMIT) denied.delete(denied.values().next().value!);
         denied.add(signature);

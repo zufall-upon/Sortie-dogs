@@ -154,7 +154,7 @@ test("shared-clone linked checkout uses filesystem snapshot protection without t
   }
 }));
 
-test("snapshot distinguishes a changed manifest from unavailable source scope", async () => fixture(async root => {
+test("snapshot reports a changed manifest and pins a dangling source link", async () => fixture(async root => {
   const manifestPath = join(root, "manifest.json"), manifest = JSON.stringify({ read: ["input"], write: [] });
   await writeFile(manifestPath, manifest);
   let reason = "";
@@ -162,9 +162,11 @@ test("snapshot distinguishes a changed manifest from unavailable source scope", 
     { onUnavailable: value => { reason = value; } }), undefined);
   assert.equal(reason, "manifest-hash-mismatch");
   await symlink(join(root, "missing"), join(root, "input"));
-  assert.equal(await protectedSnapshot({ projectRoot: root, manifestPath, manifestHash: hash(manifest) },
-    { onUnavailable: value => { reason = value; } }), undefined);
-  assert.equal(reason, "source-or-candidate-unavailable");
+  const authorization = { projectRoot: root, manifestPath, manifestHash: hash(manifest) };
+  const dangling = await protectedSnapshot(authorization);
+  assert.ok(dangling, "one dangling link is pinned as such, not a reason to void every check");
+  await writeFile(join(root, "missing"), "now present");
+  assert.notEqual((await protectedSnapshot(authorization))!.source, dangling.source, "its target appearing changes the identity");
 }));
 
 test("tracked input scans do not execute root or nested Git fsmonitor hooks", async () => fixture(async root => {
@@ -916,7 +918,7 @@ test("operation output creation preserves input identity but input changes do no
   assert.equal(await operationInputSnapshot(root, pinned.binding), undefined);
 }));
 
-test("project-local tool dependency directory symlinks remain verifiable, but external links do not", async () => fixture(async root => {
+test("project-local tool dependency directory symlinks remain verifiable, and outward links pin their own identity", async () => fixture(async root => {
   await mkdir(join(root, ".sortie-env/node_modules/pkg"), { recursive: true });
   await writeFile(join(root, ".sortie-env/node_modules/pkg/index.js"), "first");
   await symlink(".sortie-env/node_modules", join(root, "node_modules"), "dir");
@@ -928,8 +930,9 @@ test("project-local tool dependency directory symlinks remain verifiable, but ex
   assert.notEqual(changed.candidate, pinned.candidate);
   await rm(join(root, "node_modules"));
   await symlink(resolve("_testenv"), join(root, "node_modules"), "dir");
-  assert.equal(await protectedSnapshot({ projectRoot: root, manifestPath: join(root, "manifest.json"),
-    manifestHash: hash((await readFile(join(root, "manifest.json"))).toString("utf8")) }), undefined);
+  const outward = await refreshProtectedSnapshot(root, pinned.binding);
+  assert.ok(outward, "an outward directory link is pinned by its own identity");
+  assert.notEqual(outward.candidate, changed.candidate, "redirecting a dependency outside the project is still visible");
   await rm(join(root, "node_modules"));
   await symlink(".sortie-env/node_modules", join(root, "node_modules"), "dir");
   await symlink("../..", join(root, ".sortie-env/node_modules/loop"), "dir");

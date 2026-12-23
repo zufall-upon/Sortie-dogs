@@ -1,6 +1,6 @@
 import { V010_RUNTIME_ASSET_VERSION } from "../asset-version.js";
 import { MISSION_BEHAVIOR_REVIEW, MISSION_GIT_SCOPE, REVIEWER_VALIDATION_WORKFLOW } from "../runtime-mission-assets.js";
-import { cancelledMissionRetainsAcceptance, directValidationRegistrationPlanHash, reviewerCorrectionGoalDeclaration, unitValidation, unitValidationCwd, operatorGitPathAuthorized, OperatorContractError, OperatorRuntime, type OperatorProgress, type OperatorState } from "../core/operator-runtime.js";
+import { cancelledMissionRetainsAcceptance, directValidationRegistrationPlanHash, recoverLegacyRegistrationScopes, reviewerCorrectionGoalDeclaration, unitValidation, unitValidationCwd, operatorGitPathAuthorized, OperatorContractError, OperatorRuntime, type OperatorProgress, type OperatorState } from "../core/operator-runtime.js";
 import { DEFAULT_OPERATOR_PROPOSAL_BUDGET, OPERATOR_APPROVAL_CONTRACT, OPERATOR_PROPOSAL_BUDGET_CAPS, OPERATOR_PROPOSAL_REVISION_CONTRACT,
   OperatorProposalBudgetError, OperatorProposalRuntime } from "../core/operator-proposal.js";
 import { CANONICAL_AGENT_ROLES, canonicalAgent, profileAgent, profileTool, V010_RUNTIME_PROFILE,
@@ -17,11 +17,11 @@ import { RunFlightLedgerError } from "../core/run-flight-ledger.js";
 import { decoratePreviewHeadings, returnReportPanel } from "./receipt-presentation.js";
 import { reportText, resolveReportLocale } from "./report-locale.js";
 import { sanitizeTerminalReport, terminalRunOutcome } from "./run-metrics.js";
-import { normalizeCommand, canonicalObservedValidationMembers, createProjectPaths, createWriteGate, extractWritePaths, isShellTool, WriteDeniedError } from "./gate.js";
+import { normalizeCommand, canonicalObservedValidationMembers, createProjectPaths, createWriteGate, estimateShellWrites, extractWritePaths, isShellTool, writeScopesOverlap, WriteDeniedError } from "./gate.js";
 import { normalizeExecutionScope, normalizeManifestScope, normalizeRelativePath } from "../core/path.js";
 import { OperatorMissionRuntime, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewIndependent, missionReviewScope, missionReviewTask,
   missionCommandOutcome, missionConversationContext, missionExecutionComplete, missionExecutionRecoveryAction, missionExecutionStatus, missionOperationCommandMatch,
-  missionOperationCommandDecorated, missionOperationCommandRebind, missionOperationDirectoryMatch, missionOperationInputHash,
+  missionOperationBlocksLaunch, missionOperationCommandDecorated, missionOperationCommandRebind, missionOperationDirectoryMatch, missionOperationInputHash, missionOperationRecoveryUnresolved,
   missionOperationSummary, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, type OperatorMission } from "../core/operator-mission.js";
 import { publishMissionProgress } from "./mission-progress.js";
 import { formatWorkQuantity, planWorkQuantity } from "../core/work-quantity.js";
@@ -1065,6 +1065,16 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       },
       onRootTerminal: (root, receipt) => operators.terminal(root, receipt),
     };
+    /** Reviewer independence concerns the candidate and its inputs. Diagnostics may use scratch files freely. */
+    async function writesReviewCandidate(root: string, tool: string, args: Record<string, unknown>): Promise<boolean> {
+      const paths = estimateShellWrites(tool, args, input.directory).paths;
+      if (!paths.length) return false;
+      const run = await operators.read(root);
+      const scopes = run?.units.flatMap(unit => [...unit.unit.write, ...unit.unit.read]) ?? [];
+      if (!scopes.length) return true;
+      return writeScopesOverlap(paths.map(path => resolve(input.directory, path)),
+        scopes.map(path => resolve(input.directory, normalizeManifestScope(path).path)));
+    }
     function assertMissionWritePaths(mission: OperatorMission | undefined, paths: readonly string[]): void {
       for (const path of paths) {
         const absolute = resolve(input.directory, normalizeManifestScope(path).path);
@@ -1358,8 +1368,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           run.units[0]?.failure?.outcome === "fail" && !run.units[0]?.normalRemediationUsed) {
         return { ...packet, task: missions.task(mission),
           next_action: `Fast-lane: declared validation failed. After the ${run.units[0]?.directExecution ? "direct execution settles" : "Worker returns"}, for the same scope and command ` +
-            `call ${retryMissionUnit} once, then ${startDirectUnit} to correct and formally validate here when you have the context; ` +
-            `delegate its Worker only when useful. For a changed contract use ${planUnits} with executor=self, reason and one ` +
+            `call ${retryMissionUnit}, then ${startDirectUnit} to correct and formally validate here when you have the context; ` +
+            `delegate its Worker only when useful. For a changed contract use ${planUnits} with executor=self and one ` +
             `corrective unit. The Coordinator remains available for actual coordination. Keep cumulative budget and failed history.` };
       }
       if (mission.coordinator === null && mission.runID === run?.runID && !mission.dispatchOpen &&
@@ -1741,8 +1751,12 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             ["open", "running"].includes(activeMission.phase)) {
           return JSON.stringify({ ...missionDispatchPacket(activeMission, await operators.read(root)), budget: await control!.currentBudget(root) });
         }
-        const result = await operators.next(root, context.sessionID);
         const mission = await missions.read(root);
+        // A Coordinator owns this run. Show Operator its real state and next step instead of an ownership error.
+        if (context.sessionID === root && mission?.coordinator && !["cancelled", "completed"].includes(mission.phase)) {
+          return JSON.stringify({ ...missionDispatchPacket(mission, await operators.read(root)), budget: await control!.currentBudget(root) });
+        }
+        const result = await operators.next(root, context.sessionID);
         if (mission && !["cancelled", "completed"].includes(mission.phase)) {
           if (record(result) && record(result.task)) return JSON.stringify(result);
           return JSON.stringify({ ...missionDispatchPacket(mission, await operators.required(root)), budget: await control!.currentBudget(root) });
@@ -3378,15 +3392,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         return JSON.stringify({ status: "recorded", consultation: consultation.consultations?.at(-1) });
       } };
     const retryMissionUnit = `${profile.toolPrefix}retry_mission_unit`, rescueMissionUnit = `${profile.toolPrefix}rescue_mission_unit`;
-    tools[retryMissionUnit] = { description: "Owning Coordinator or Fast-lane Operator: after a host-classified direct or Worker validation failure, prepare one same-scope remediation. Use start_direct_unit to correct and formally validate in this session, or dispatch the returned Worker when useful. Exact settlement, a quiescent and released writer, and remaining cumulative unit budget are required; acceptance and scope remain intact.",
+    tools[retryMissionUnit] = { description: "Owning Coordinator or Fast-lane Operator: after a direct or Worker unit failed its validation or ended without a usable result, continue it with the same scope. Operator may call it for an ended Coordinator. Use start_direct_unit to correct and formally validate in this session, or dispatch the returned Worker when useful. Exact settlement, a quiescent and released writer, and remaining cumulative unit budget are required; acceptance and scope remain intact.",
       args: { unit_id: stringSchema }, execute: async (args, context) => {
         const { root } = await missionAuthority(context.sessionID);
         return serializeDispatchTransition(root, async () => {
           const { mission } = await missionAuthority(context.sessionID);
-          if (context.sessionID !== (mission.coordinator ?? root) ||
-              (await identity(context.sessionID)).role !== (mission.coordinator ? "dog-operator" : "dog-coordinator")) {
-            throw new Error("mission-remediation-coordinator-required");
-          }
+          // Operator may recover for an ended Coordinator; the prepared unit still returns to that owner.
+          const forCoordinator = context.sessionID === root && !!mission.coordinator;
+          if (!forCoordinator && context.sessionID !== (mission.coordinator ?? root)) throw new Error("mission-remediation-coordinator-required");
           const run = await operators.required(root), unitID = String(args.unit_id);
           const unit = run.units.find(item => item.unit.id === unitID);
           const attempt = [...(mission.attempts ?? [])].reverse().find(item => item.runID === run.runID && item.unitID === unitID);
@@ -3394,11 +3407,15 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             attempt.failure.code === "acceptance" && typeof unit?.failure?.exitCode === "number" && unit.failure.exitCode !== 0 &&
             unit.directExecution?.checks.some(check => check.exitCode === unit.failure?.exitCode &&
               JSON.stringify(check.command) === JSON.stringify(unit.failure?.command));
-          if (!unit || unit.status !== "failed" || unit.resultClass !== "acceptance" || unit.failure?.outcome !== "fail" ||
-              unit.normalRemediationUsed || !attempt || !["implementation", "direct_execution"].includes(attempt.kind) || attempt.status !== "failed" ||
-              (attempt.failure?.category !== "implementation" && !oldDirectUnknown)) throw new Error("operator-mission-normal-remediation-unavailable");
+          // The cumulative unit budget bounds retries. A failed check, a second failure and a unit
+          // that ended without a usable result are all ordinary reasons to continue the same work.
+          if (!unit || unit.status !== "failed" || !attempt || attempt.status !== "failed" || unit.reviewerCorrection || unit.terminalRescue ||
+              !["implementation", "direct_execution", "normal_remediation"].includes(attempt.kind) ||
+              !(unit.resultClass === "process-defect" || unit.resultClass === "acceptance" && unit.failure?.outcome === "fail" &&
+                (attempt.failure?.category === "implementation" || oldDirectUnknown))) throw new Error(
+            `operator-mission-normal-remediation-unavailable: ${!unit ? "unknown unit_id" : `unit is ${unit.status}`}; use ${planUnits} for a changed plan`);
           if (attempt.kind === "direct_execution") {
-            try { await assertDirectPlanningQuiescent(context.sessionID, context.callID, retryMissionUnit); }
+            try { await assertDirectPlanningQuiescent(forCoordinator ? mission.coordinator! : context.sessionID, context.callID, retryMissionUnit); }
             catch (error) {
               const packet = missionPacket(mission, run);
               return JSON.stringify({ ...packet, run_status: packet.status, status: "non_rescue",
@@ -3417,6 +3434,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           }
           const prepared = await operators.prepareMissionNormalRemediation(root, run.runID, unitID);
           control!.enableUnits(root, 1);
+          if (forCoordinator) return JSON.stringify({ ...missionDispatchPacket(await missions.required(root), prepared),
+            status: "normal_remediation_prepared", run_id: prepared.runID, unit_id: unitID, budget: await control!.currentBudget(root) });
           const next = await operators.next(root, context.sessionID);
           return JSON.stringify({ status: "normal_remediation_prepared", run_id: prepared.runID,
             unit_id: unitID, task: record(next) ? next.task : undefined, budget: await control!.currentBudget(root) });
@@ -4017,7 +4036,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             current.unit.unit.id !== direct.unit.unit.id || current.unit.callID !== direct.unit.callID ||
             current.unit.childSessionID !== request.sessionID ||
             current.unit.directExecution?.startedAt !== direct.unit.directExecution.startedAt ||
-            /^task_id: (.+)$/mu.exec(current.unit.task.prompt)?.[1] !== taskID || current.mission.execution?.recovery) return;
+            /^task_id: (.+)$/mu.exec(current.unit.task.prompt)?.[1] !== taskID || current.mission.execution && missionOperationRecoveryUnresolved(current.mission.execution)) return;
       }
       await missions.update(root, current => {
         if (current.id !== mission.id || !current.execution || current.runID !== mission.runID ||
@@ -4028,7 +4047,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           const attempts = (current.attempts ?? []).filter(item => item.runID === direct.run.runID &&
             item.unitID === direct.unit.unit.id && item.taskID === taskID && item.callID === direct.unit.callID &&
             item.childSessionID === request.sessionID && item.kind === "direct_execution" && item.status === "dispatched");
-          if (current.execution.recovery || attempts.length !== 1) return;
+          if (missionOperationRecoveryUnresolved(current.execution) || attempts.length !== 1) return;
         }
         const inputHash = missionOperationInputHash(request.tool, String(operationArgs.command), current.execution.directory);
         let observation = current.execution.observations.find(item => item.sessionID === request.sessionID && item.callID === request.callID);
@@ -4244,9 +4263,12 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         nextRegistration?.validation_cwd ?? {}) ||
         JSON.stringify(unitValidation(activeDirect)) !== JSON.stringify(nextRegistration?.validation));
       const registrationPlanHash = previous && activeDirect && directValidationRegistrationPlanHash(previous, plan, activeDirect.unit.id);
-      if (previous && activeDirect && (registrationChanged || replanning && registrationPlanHash === previous.planHash)) {
-        if (!reason?.trim()) throw new Error("mission-replan-reason-required: name the validation registration correction");
-         if (execution !== undefined && !emptyImplementationExecution) throw new Error("mission-validation-registration-operation-change-forbidden");
+      // Correct the active admission in place only when nothing except its check recipe changed.
+      // Any wider change is an ordinary replan below, not a refusal of the caller's new plan.
+      const registrationOnly = !!previous && !!activeDirect && (execution === undefined || emptyImplementationExecution) &&
+        (registrationPlanHash === previous.planHash ||
+          !!registrationChanged && !!recoverLegacyRegistrationScopes(previous, plan, activeDirect.unit.id));
+      if (previous && activeDirect && registrationOnly && (registrationChanged || replanning)) {
          await assertDirectPlanningQuiescent(actor, planningCallID);
          const owner = await directExecution(actor);
          if (owner) await syncValidationRegistration(owner, true);
@@ -4262,7 +4284,6 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       }
       if (replanning && previous) {
         const previousRunID = previous.runID;
-        if (!reason?.trim()) throw new Error("mission-replan-reason-required: name the observed correction or write-scope extension");
         const ownDirect = previous.units.find(unit => unit.status === "running" &&
           unit.directExecution?.actor === actor && !unit.reviewerCorrection);
         // Replanning consumes another ordinary unit; ending this admission does not refund it.
@@ -4654,7 +4675,6 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
            if (validationRecipe !== undefined || validationDirectories !== undefined) {
              if (!reviewer || existing?.author !== context.sessionID || existing.status !== "running" ||
                  mission.runID !== run.runID) throw new Error("mission-validation-registration-owner-mismatch");
-             if (typeof args.reason !== "string" || !args.reason.trim()) throw new Error("mission-replan-reason-required: name the validation registration correction");
              const unit = run.units.find(unit => unit.reviewerCorrection?.author === context.sessionID)!;
              const validation = validationRecipe === undefined ? unit.unit.validation : validationRecipe;
              if (!Array.isArray(validation) || validation.some(command => typeof command !== "string")) throw new Error("mission-validation-registration-invalid");
@@ -5513,7 +5533,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
               args.command, resolve(input.directory, typeof args.workdir === "string" ? args.workdir : "."),
               candidate => control!.reserveMissionFabricValidation(root, candidate, request.sessionID, request.callID))) return;
         if (who.role === "dog-reviewer" && !writer && ["bash", "shell", "powershell", "pwsh"].includes(request.tool.toLowerCase()) &&
-            extractWritePaths(request.tool, args, input.directory).paths.length) throw new Error("mission-reviewer-readonly");
+            await writesReviewCandidate(root, request.tool, args)) throw new Error("mission-reviewer-readonly: review output may go to a scratch path; the reviewed files stay unchanged");
         const repairAccess = writer ? await operators.repairValidationAccess(root, request.sessionID) : null;
         if (repairAccess !== null) {
           const bind = profileTool(profile, "sortie_bind_write_gate"), release = profileTool(profile, "sortie_release_write_gate");
@@ -5540,7 +5560,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           // Coordinator retains native implementation authority. Declare executor=self
           // when formal checks must be attached to a unit; no role-specific edit denial.
           await runtimeBridge.assertMissionWrite?.(request.sessionID,
-            extractWritePaths(request.tool, args, input.directory).paths);
+            estimateShellWrites(request.tool, args, input.directory).paths);
           return;
         }
         if (request.tool === "task" && args.subagent_type === profileAgent(profile, "dog-operator") &&
@@ -5796,7 +5816,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
               // reloads cannot both spend this operation. A crash here stays unknown.
               await missions.update(root, current => {
                 if (current.runID !== mission.runID || !current.execution) throw new Error("mission-operation-admission-stale");
-                if (current.execution.recovery) throw new Error("mission-operation-recovery-unavailable: recover the existing native history before launch; do not replay or rerun");
+                if (missionOperationRecoveryUnresolved(current.execution)) throw new Error("mission-operation-recovery-unavailable: recover the existing native history before launch; do not replay or rerun");
                 const prior = current.execution.observations.filter(item => item.command === declaredOperation && item.directory === current.execution!.directory);
                 // Status may have saved this current call's pre-hook envelope first.
                 // Only this genuine callback can claim that exact history-only input;
@@ -5805,11 +5825,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
                   !item.hostAdmitted && !item.prelaunchRejection && !item.conflicting && !item.nativeProcessObserved &&
                   item.status === "running" && !item.completedAt && item.exit === undefined && !item.shellID && item.outcome === undefined && item.result === undefined &&
                   item.nativeInputHash === missionOperationInputHash(request.tool, operationArgs.command as string, current.execution!.directory));
-                if (prior.some(item => item !== historyOnly && (item.callID === request.callID && item.sessionID === request.sessionID ||
-                    item.conflicting || item.outcome !== "not-started" || !item.prelaunchRejection ||
-                    item.prelaunchRejection.runID !== current.runID && !(item.sourceRunID === item.prelaunchRejection.runID &&
-                      item.sourceUnitID && item.nativeCallHash && item.nativeExecutionHash && item.nativeInputHash === item.prelaunchRejection.inputHash)))) {
-                  throw new Error("mission-operation-already-admitted: recover this operation's existing native result; do not replay or rerun");
+                // Our own earlier refusal never ran, whichever run or author received it. Requiring
+                // its native history to be re-proven turned one refusal into a permanent deadlock.
+                const blocking = prior.find(item => item !== historyOnly &&
+                  (item.callID === request.callID && item.sessionID === request.sessionID || missionOperationBlocksLaunch(item)));
+                if (blocking) {
+                  throw new Error("mission-operation-already-admitted: recover this operation's existing native result; do not replay or rerun" +
+                    ` (call ${blocking.callID}: ${blocking.conflicting ? "conflicting records" : blocking.outcome === "executed" ? "already succeeded"
+                      : blocking.completedAt ? "result unknown" : "still running"})`);
                 }
                 if (historyOnly) { historyOnly.hostAdmitted = true; historyOnly.nativeCallHash = missionOperationCallHash(operationArgs, current.execution!.directory); }
                 else current.execution.observations.push({ command: declaredOperation, directory: current.execution.directory, hostAdmitted: true,

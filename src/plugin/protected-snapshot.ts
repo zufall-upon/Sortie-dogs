@@ -329,12 +329,18 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
     });
     if (metadata === undefined) { entries.push([scoped, "missing"]); return true; }
     if (metadata.isSymbolicLink()) {
-      const target = await realpath(physical).catch(() => undefined);
-      if (target === undefined) return false;
-      const relativeTarget = relative(canonicalRoot, target);
-      if (relativeTarget === ".." || relativeTarget.startsWith("../") || isAbsolute(relativeTarget)) return false;
-      const targetMetadata = await stat(target);
       const link = await readlink(physical);
+      const target = await realpath(physical).catch(() => undefined);
+      // One dangling or outward link inside a broad scope must not void every check. Pin the
+      // link itself; its label records that nothing behind it was fingerprinted.
+      if (target === undefined) { entries.push([scoped, `symlink:${link}`, "target-missing"]); return true; }
+      const relativeTarget = relative(canonicalRoot, target);
+      const targetMetadata = await stat(target);
+      if (relativeTarget === ".." || relativeTarget.startsWith("../") || isAbsolute(relativeTarget)) {
+        entries.push([scoped, `symlink:${link}`, targetMetadata.isFile()
+          ? createHash("sha256").update(await readFile(target)).digest("hex") : `target-outside-project:${target}`]);
+        return true;
+      }
       if (targetMetadata.isDirectory()) {
         // Keep the logical scope path and link target in the digest; do not follow external links or cycles.
         entries.push([scoped, `symlink:${link}`]);
@@ -349,7 +355,7 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
         for (const child of (await readdir(target)).sort()) if (!await visit(join(absolute, child), next, projectArtifacts, join(target, child))) return false;
         return true;
       }
-      if (!targetMetadata.isFile()) return false;
+      if (!targetMetadata.isFile()) { entries.push([scoped, `symlink:${link}`, "target-special"]); return true; }
       entries.push([scoped, `symlink:${link}`, createHash("sha256").update(await readFile(target)).digest("hex")]);
       return true;
     }
@@ -363,7 +369,8 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
       for (const child of (await readdir(physical)).sort()) if (!await visit(join(absolute, child), next, projectArtifacts, join(physical, child))) return false;
       return true;
     }
-    if (!metadata.isFile()) return false;
+    // Sockets, pipes and devices have no stable bytes. Record their presence only.
+    if (!metadata.isFile()) { entries.push([scoped, "special"]); return true; }
     entries.push([scoped, "file", createHash("sha256").update(await readFile(physical)).digest("hex")]);
     return true;
   };
@@ -392,7 +399,7 @@ async function declaredScopeDigest(projectRoot: string, paths: readonly string[]
   const key = JSON.stringify(external);
   let pending = artifactsMemo?.get(key);
   if (!pending) {
-    pending = declaredArtifacts(external);
+    pending = declaredArtifacts(external, 0, { reportOutsideLinks: true });
     artifactsMemo?.set(key, pending);
   }
   const artifacts = await pending.catch(() => undefined);

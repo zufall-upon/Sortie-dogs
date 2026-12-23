@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -57,7 +57,10 @@ test("public continuity retains old/long text and tool results across cold/parti
   assert.equal(updated.phase, "open");
   assert.equal(updated.runID, null);
   assert.equal(updated.execution, undefined, "history cannot count as execution/validation");
-  assert.equal(JSON.parse(await readFile(source.path, "utf8")).entries.length, history.length, "old snapshot remains exact");
+  const grown = JSON.parse(await readFile(source.path, "utf8")).entries;
+  assert.deepEqual(grown.slice(0, history.length), archive.entries, "earlier entries stay exact and addressable by ID");
+  assert.equal((await readdir(dirname(source.path))).filter(name => name.startsWith("context-")).length, 1,
+    "one conversation grows one file, not a full copy per handoff");
   const unavailable = await runtime.retainContext("root", "root", []);
   assert.equal(unavailable.continuity!.sources[0]!.sha256, updated.continuity!.sources[0]!.sha256);
   assert.equal(unavailable.continuity!.sources[0]!.history_available, false);
@@ -89,7 +92,7 @@ test("original attachment bytes and message order survive file-only, compacted a
   const uri = "https://example.invalid/original.pdf";
   const external = await retainMissionContext(directory, "root", [{ info: { id: "external", role: "user" },
     parts: [{ type: "file", url: uri, mime: "application/pdf" }] }]);
-  assert.equal(external.source.attachments![0]!.url, uri, "retain references without fetching or adding an availability gate");
+  assert.equal(external.source.attachments!.find(ref => ref.message_id === "external")!.url, uri, "retain references without fetching or adding an availability gate");
 }));
 
 for (const mode of ["root", "coordinator", "unavailable-history"]) test(`${mode} passes available context into the native Worker read without a history gate`, async () => fixture(async directory => {
