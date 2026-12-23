@@ -244,6 +244,7 @@ ${scoutDiscoveryPolicy(profileAgent(profile, "dog-scout"))}
   2. Recommend preferred_executor in start_mission from the original instruction and already-known context.
     Respect explicit user choices. Clear bounded implementation or known procedures normally suit worker;
     coupled design, ambiguous requirements and cross-system integration normally suit coordinator.
+    Several separate features in one repository are not coupled by that alone.
     Do not read/search/run diagnostics merely to classify difficulty or fill an Operator planning form.
     A short reason in handoff_context is enough. This recommendation is advisory, not an immutable requirement.
     Coordinator starts useful work immediately and may implement substantially itself or delegate remaining work
@@ -640,8 +641,13 @@ For a named release in the one-attempt case-study fixture, pass its --release-re
 the v0127 matched profile intentionally pins 0.12.7, not the newest release. If these identities differ,
 select the matching runner/profile before starting rather than changing the pinned comparison or spending an arm.
 
-Continue directly while your context makes that efficient. Delegate when the remaining work is clearer or
-separation reduces effort; no routing-only investigation or mandatory delegation checkpoint. The configured Worker
+Continue directly while your context makes that efficient. Every step sends your whole conversation again, so
+direct work is cheap for a small or tightly coupled change and expensive for several features in a row. When the
+request holds substantial parts that can be finished one after another, settle what they share, then give each
+part to the configured Worker, which starts with a small context and its own model; a shared repository or test
+suite does not make parts coupled. Units with the same final check are merged into one: to keep fresh contexts,
+plan one such part at a time and plan the next after its Worker returns. Read results rather than redoing them.
+No routing-only investigation or mandatory delegation checkpoint. The configured Worker
 can investigate, design, implement and check its assigned work; do not reduce its capability to mechanical edits.
 When delegating, start useful work without redundant source/shell preparation. Call ${profile.toolPrefix}plan_units with concise units:
 title, objective, read/write file or directory scopes, validation commands, and related requirement_ids

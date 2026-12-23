@@ -116,12 +116,17 @@ export async function retainMissionContext(directory: string, sessionID: string,
     ...(attachments.length ? { attachments } : {}) }, entries };
 }
 
+// Enough to recognize a call; its full bytes stay one read away. A Worker pays for this text on every step.
+const RECENT_TOOLS = 5, RECENT_TOOL_TEXT = 400;
+
 /** Small inline view, with explicit pointers to every omitted byte in the exact snapshot. */
 export function missionContextView(source: MissionContextSource, entries: readonly PublicMissionContext[], suppliedRequestIDs: readonly string[] = []) {
-  const textEntries = entries.filter(entry => entry.text.trim() && !suppliedRequestIDs.includes(entry.id));
+  // A Coordinator's own dispatch text only repeats requirements and notes this handoff already carries.
+  const textEntries = entries.filter(entry => entry.text.trim() && !suppliedRequestIDs.includes(entry.id) &&
+    !(entry.role === "user" && /^mission_id: mission-/mu.test(entry.text.slice(0, 200))));
   const selected = textEntries.slice(-8);
   const tools = entries.flatMap(entry => entry.tools.map(tool => ({ message_id: entry.id, ...tool })));
-  const recentTools = tools.filter(tool => !tool.tool.startsWith("sortie_") && ["completed", "error"].includes(tool.status ?? "")).slice(-8);
+  const recentTools = tools.filter(tool => !tool.tool.startsWith("sortie_") && ["completed", "error"].includes(tool.status ?? "")).slice(-RECENT_TOOLS);
   return { ...source, omitted_text_entries: textEntries.length - selected.length,
     conversation: selected.map(entry => ({ id: entry.id, role: entry.role, text: entry.text.slice(0, 4000),
       ...(entry.text.length > 4000 ? { truncated: true, original_characters: entry.text.length } : {}) })),
@@ -129,8 +134,8 @@ export function missionContextView(source: MissionContextSource, entries: readon
     recent_tools: recentTools
       .map(tool => {
         const input = tool.input === undefined ? undefined : JSON.stringify(tool.input);
-        return { ...tool, input: input?.slice(0, 1000), output: tool.output?.slice(0, 1000), error: tool.error?.slice(0, 1000),
-          truncated: [input, tool.output, tool.error].some(value => value !== undefined && value.length > 1000),
+        return { ...tool, input: input?.slice(0, RECENT_TOOL_TEXT), output: tool.output?.slice(0, RECENT_TOOL_TEXT), error: tool.error?.slice(0, RECENT_TOOL_TEXT),
+          truncated: [input, tool.output, tool.error].some(value => value !== undefined && value.length > RECENT_TOOL_TEXT),
           detail_ref: { path: source.path, message_id: tool.message_id, call_id: tool.call_id } };
       }),
   };

@@ -1,11 +1,12 @@
 // Runs whole Missions on the real OpenCode V2 host with a scripted local model: no credentials, no model cost.
-// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|scout] [codemode]
+// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|scout|sequence] [codemode]
 // delegate: a Worker receives a note while it runs, uses ordinary shell forms and a multiline check.
 // relaunch: our own hook refuses an operation once; the Coordinator then runs it, is checked by review_mission
 //           itself, and an unusable Reviewer choice still leads to an independent Review.
 // restart:  delegate, but the host is killed while the Worker's shell runs and then started again.
 // limit:    delegate, but the Worker's provider refuses it once with a spent quota that resets in a few seconds.
 // scout:    delegate, after the Operator asked a Scout that needs more than eight reads to answer.
+// sequence: two parts with the same final check, planned one after the other, each in a fresh Worker.
 // codemode: the host's `full_codemode` flag, on by default in OpenCode Dev, where models reach read and shell
 //           only through scripts sent to `execute`.
 import assert from 'node:assert/strict';
@@ -21,7 +22,7 @@ const text = value => typeof value === 'string' ? value : Array.isArray(value) ?
 const json = value => { try { return JSON.parse(value.slice(value.indexOf('{'), value.lastIndexOf('}') + 1)); } catch { return undefined; } };
 
 const REMOVE = 'rm -r -- fixture-output';
-const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], scout: [] };
+const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], scout: [], sequence: [] };
 const SCOUT_READS = 12;
 
 /** Each role answers from what it has already done in this conversation, like a very predictable model. */
@@ -72,6 +73,18 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (!did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'The directory was removed once and the fact was recorded.' } };
     return 'Candidate submitted.';
   }
+  if (role === 'coordinator' && scenario === 'sequence') {
+    const plans = calls.filter(call => call.name === 'sortie_v010_plan_units');
+    const part = name => ({ name: 'sortie_v010_plan_units', args: { executor: 'worker', reason: name, units: [{ title: `Write ${name}`, objective: `Write ${name}`,
+      read: ['check.mjs'], write: [`out/${name}.txt`], validation: ['node check.mjs\nnode check.mjs --twice'] }] } });
+    if (!plans.length) return part('result');
+    if (tasks.length < plans.length) return send(json(result(plans.at(-1).id)).task);
+    if (ended() < plans.length) return 'Waiting for the Worker.';
+    if (plans.length === 1) return part('second');
+    if (!did('sortie_v010_review_mission')) return { name: 'sortie_v010_review_mission', args: { risk_tags: [] } };
+    if (!did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'Both parts were written and checked.' } };
+    return 'Candidate submitted.';
+  }
   if (role === 'coordinator') {
     if (!did('sortie_v010_plan_units')) return { name: 'sortie_v010_plan_units', args: { executor: 'worker', units: [{ title: 'Write the fact', objective: 'Write the fact',
       read: ['check.mjs'], write: ['out/result.txt'], validation: ['node check.mjs\nnode check.mjs --twice'] }] } };
@@ -89,6 +102,10 @@ export function script(role, messages, scenario = 'delegate', project = '') {
   if (relaunch) return shells.length ? 'PROCESS_DEFECT: the removal was refused before it started.' : { name: 'shell', args: { command: REMOVE, workdir: project } };
   // Ordinary shell forms that used to be refused: a variable destination outside the scope and heredoc comparisons.
   if (!shells.length) return { name: 'shell', args: { command: 'set -eu\nscratch="$PWD/scratch-$$"\nmkdir -p "$scratch" out\nnode - <<\'JS\'\nif (3 > 2) console.log("compared");\nJS\nsleep 6' } };
+  if (scenario === 'sequence' && shells.length === 1) {
+    const name = seen('Write second') ? 'second' : 'result';
+    return { name: 'shell', args: { command: `printf '%s\\n' '${NOTE}' > out/${name}.txt` } };
+  }
   const fact = new RegExp(NOTE, 'u').exec(messages.map(message => text(message.content)).join('\n'))?.[0] ?? 'missing';
   if (shells.length === 1) return { name: 'shell', args: { command: `base=out; printf '%s\\n' '${fact}' > "$base/result.txt"` } };
   if (shells.length === 2) return { name: 'shell', args: { command: 'node check.mjs\nnode check.mjs --twice' } };
@@ -178,7 +195,7 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
     const notes = read("select session_id, data from session_message where type = 'synthetic'").map(row => ({ session: row.session_id, ...JSON.parse(row.data) }));
     const result = { scenario, codemode, host: fixture.cliVersion, package: fixture.pkg.version, code, phase: mission?.phase, attempts: mission?.attempts?.map(item => [item.kind, item.status]),
       review: mission?.review && [mission.review.mode, mission.review.verdict], removed: await access(join(project, 'fixture-output')).then(() => false, () => true),
-      file: await readFile(join(project, 'out/result.txt'), 'utf8').catch(() => null), tools, notes: notes.map(item => ({ session: item.session, source: item.metadata?.source, state: item.metadata?.state })),
+      file: await readFile(join(project, 'out/result.txt'), 'utf8').catch(() => null), second: await readFile(join(project, 'out/second.txt'), 'utf8').catch(() => null), tools, notes: notes.map(item => ({ session: item.session, source: item.metadata?.source, state: item.metadata?.state })),
       limited_at: model.requests.limited, requests: model.requests, stderr: stderr.slice(-2000), project };
     await writeFile(join(fixture.run, 'result.json'), JSON.stringify(result, null, 2));
     return result;
@@ -192,6 +209,10 @@ if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.arg
   assert.equal(result.file, `${NOTE}\n`, 'the fact was not written');
   assert.equal(result.removed, result.scenario === 'relaunch', 'only the relaunch scenario removes the directory');
   if (result.scenario === 'limit') assert.ok(result.requests.some(item => item.role === 'worker' && item.at > result.limited_at + 40_000), 'the Worker did not resume after the reset');
+  if (result.scenario === 'sequence') {
+    assert.equal(result.second, `${NOTE}\n`, 'the second part was not written');
+    assert.equal(new Set(result.tools.filter(item => /PASS --twice/u.test(item.output)).map(item => item.session)).size, 2, 'both parts ran in one context');
+  }
   if (result.scenario === 'scout') {
     const asked = result.requests.filter(item => item.role === 'scout');
     assert.ok(asked.length > SCOUT_READS && String(asked.at(-1).answer).startsWith('SCOUT_ANSWER'), 'the Scout was stopped before it answered');

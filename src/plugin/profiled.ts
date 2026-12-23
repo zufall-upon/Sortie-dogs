@@ -5274,7 +5274,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         if (!record(packet) || !run || packet.run_id !== run.runID) return result;
         const merged = mergedMissionUnits(units, { units: run.units.map(unit => unit.unit) });
         return merged.length ? JSON.stringify({ ...packet, merged_units: merged,
-          merged_units_reason: "Units with the same final validation command are one proof, so they run as one unit in one Worker. Give each its own final check to keep them separate." }) : result;
+          merged_units_reason: "Units with the same final validation command are one proof, so they run as one unit in one context. For separate parts, plan one at a time with executor worker and plan the next after it returns." }) : result;
       } catch { return result; }
     };
     const displayedWork = new Map<string, string>();
