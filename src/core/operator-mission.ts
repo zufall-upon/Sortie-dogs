@@ -816,6 +816,26 @@ export class OperatorMissionRuntime {
       await this.save(this.file(root, ".request"), request);
     });
   }
+  /**
+   * Requests are captured per directory. A session moved here after the user spoke has none, or only one
+   * from an earlier visit, while the host conversation still holds the original words.
+   */
+  async recoverRequest(root: string, history: readonly Record<string, unknown>[]): Promise<void> {
+    const users = history.flatMap(message => {
+      const info = record(message.info) ? message.info : {};
+      const text = info.role === "user" && Array.isArray(message.parts) ? message.parts.filter(record)
+        .filter(part => part.type === "text" && part.synthetic !== true && typeof part.text === "string").map(part => part.text).join("\n") : "";
+      return typeof info.id === "string" && text.trim() ? [{ id: info.id, text }] : [];
+    });
+    const latest = users.at(-1);
+    if (!latest) return;
+    await this.serial(root, async () => {
+      const saved = await this.load<MissionRequest>(this.file(root, ".request"));
+      const known = saved && users.findIndex(item => item.id === saved.id);
+      // Replace only a proven older request; an unknown ID may simply not have reached the history yet.
+      if (!saved || known! >= 0 && known! < users.length - 1) await this.save(this.file(root, ".request"), latest);
+    });
+  }
   recordLaunchConditions(root: string, raw: unknown): Promise<OperatorMission> {
     if (!record(raw) || typeof raw.source !== "string" || !raw.source.trim() || typeof raw.applies_to !== "string" || !raw.applies_to.trim() ||
         (raw.entrypoint !== undefined && (typeof raw.entrypoint !== "string" || !raw.entrypoint.trim())) ||
@@ -1058,10 +1078,9 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
       }))];
     };
     // A sole unit owns the whole request. This schedules work; it does not prove acceptance.
-    const ids = value.requirement_ids ?? (raw.length === 1 || mission.requirements.length === 1 ? mission.requirements.map(item => item.id) : []);
-    if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => mission.requirements.some(item => item.id === id))) {
-      throw new Error(`mission-unit-${index + 1}: requirement_ids must name the related R IDs; splitting multiple requirements across units needs explicit coverage`);
-    }
+    // Missing or misspelled IDs relate the unit to the whole request rather than refusing the plan.
+    const named = Array.isArray(value.requirement_ids) ? value.requirement_ids.filter(id => mission.requirements.some(item => item.id === id)) : [];
+    const ids = named.length ? named : mission.requirements.map(item => item.id);
     if (!Array.isArray(value.validation) || value.validation.length === 0 ||
         !value.validation.every(command => typeof command === "string" && command.trim())) {
       throw new Error(`mission-unit-${index + 1}: validation must contain exact commands; final command proves the unit`);

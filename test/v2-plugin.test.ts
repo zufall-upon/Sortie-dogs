@@ -1627,8 +1627,9 @@ test('requires exclusive execution', async () => {
         assert.equal((await runtime.required("root")).units[0]!.status, "running");
         const status = await tool("coordinator", "operator_status");
         assert.equal(status.attempts[0].status, "dispatched");
-        await assert.rejects(before("coordinator", "subagent", { ...nativeTask(plan.task), sessionID: "first" }),
-          /operator-unit-not-authorized/);
+        const admitted = await runtime.required("root");
+        await before("coordinator", "subagent", { ...nativeTask(plan.task), sessionID: "first" });
+        assert.deepEqual(await runtime.required("root"), admitted, "repeating a live Task joins it: no launch, spend or ownership change");
         const now = Date.now();
         const outcome = nestedBackground === "idle-failed-native" ? "failed" : "succeeded";
         if (nestedBackground === "idle-later-turn") history.first!.push(
@@ -1654,8 +1655,8 @@ test('requires exclusive execution', async () => {
           assert.deepEqual(packet.budget, pending.budget);
           const status = await tool("coordinator", "operator_status");
           assert.equal(status.attempts[0].status, "dispatched");
-          await assert.rejects(before("coordinator", "subagent", { ...nativeTask(plan.task), sessionID: "first" }),
-            /operator-unit-not-authorized/);
+          await before("coordinator", "subagent", { ...nativeTask(plan.task), sessionID: "first" });
+          assert.deepEqual(await runtime.required("root"), settled, "asking about an ambiguous Worker launches nothing");
           assert.deepEqual((await tool("coordinator", "operator_next")).budget, packet.budget);
           return;
         }
@@ -3973,7 +3974,8 @@ test("V2 interrupted Coordinator Task reconciles its native error despite a live
     await fixture.toolHooks.get("execute.before")!(resumed);
     assert.equal((await missions.required("root")).callID, "call_resumed");
     assert.equal((await readStatus()).coordinator_dispatch, "active", "the new live Task remains protected");
-    await assert.rejects(fixture.toolHooks.get("execute.before")!({ ...resumed, id: "call_duplicate" }), /mission-dispatch-not-authorized/u);
+    await fixture.toolHooks.get("execute.before")!({ ...resumed, id: "call_duplicate" });
+    assert.equal((await missions.required("root")).callID, "call_resumed", "a message to the running Coordinator never replaces its dispatch");
   } finally { cleanup?.(); await rm(directory, { recursive: true, force: true }); }
 });
 

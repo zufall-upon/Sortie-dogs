@@ -1,6 +1,6 @@
 import { V010_RUNTIME_ASSET_VERSION } from "../asset-version.js";
 import { MISSION_BEHAVIOR_REVIEW, MISSION_GIT_SCOPE, REVIEWER_VALIDATION_WORKFLOW } from "../runtime-mission-assets.js";
-import { cancelledMissionRetainsAcceptance, directValidationRegistrationPlanHash, recoverLegacyRegistrationScopes, reviewerCorrectionGoalDeclaration, unitValidation, unitValidationCwd, operatorGitPathAuthorized, OperatorContractError, OperatorRuntime, type OperatorProgress, type OperatorState } from "../core/operator-runtime.js";
+import { cancelledMissionRetainsAcceptance, directValidationRegistrationPlanHash, recoverLegacyRegistrationScopes, reviewerCorrectionGoalDeclaration, unitValidation, unitValidationCwd, operatorGitPathAuthorized, OperatorContractError, OperatorRuntime, OPERATOR_TASK_REFERENCE, type OperatorProgress, type OperatorState } from "../core/operator-runtime.js";
 import { DEFAULT_OPERATOR_PROPOSAL_BUDGET, OPERATOR_APPROVAL_CONTRACT, OPERATOR_PROPOSAL_BUDGET_CAPS, OPERATOR_PROPOSAL_REVISION_CONTRACT,
   OperatorProposalBudgetError, OperatorProposalRuntime } from "../core/operator-proposal.js";
 import { CANONICAL_AGENT_ROLES, canonicalAgent, profileAgent, profileTool, V010_RUNTIME_PROFILE,
@@ -22,7 +22,7 @@ import { normalizeExecutionScope, normalizeManifestScope, normalizeRelativePath 
 import { OperatorMissionRuntime, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewIndependent, missionReviewScope, missionReviewTask,
   missionCommandOutcome, missionConversationContext, missionExecutionComplete, missionExecutionRecoveryAction, missionExecutionStatus, missionOperationCommandMatch,
   missionOperationBlocksLaunch, missionOperationCommandDecorated, missionOperationCommandRebind, missionOperationDirectoryMatch, missionOperationInputHash, missionOperationRecoveryUnresolved,
-  missionOperationSummary, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, type OperatorMission } from "../core/operator-mission.js";
+  missionOperationSummary, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, MISSION_REFERENCE, type OperatorMission } from "../core/operator-mission.js";
 import { publishMissionProgress } from "./mission-progress.js";
 import { formatWorkQuantity, planWorkQuantity } from "../core/work-quantity.js";
 import { cachedWorkProgress, forgetWorkSession, observeActorWork, workRootForActor } from "../core/work-quantity-observations.js";
@@ -235,7 +235,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
     const selected = new Map<string, string>();
     const operatorParents = new Map<string, string>();
     const taskOwners = new Map<string, { root: string; actor: string; operator: boolean; proposal?: boolean; mission?: boolean; consultation?: string; reviewIdentity?: string }>();
-    const taskJoins = new Map<string, { sessionID: string; callID: string; output?: string; status?: "running" | "completed" }>();
+    const taskJoins = new Map<string, { sessionID: string; callID: string; output?: string; status?: "running" | "completed"; note?: string }>();
     const missionRescueSelections = new Map<string, { attemptID: string; model: string; variant: string | null }>();
     const operatorTurnLifecycle = new Map<string, "historical" | "cancelled">();
     const historicalTurnMessages = new Map<string, string>();
@@ -1065,6 +1065,34 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       },
       onRootTerminal: (root, receipt) => operators.terminal(root, receipt),
     };
+    /** A Task naming the child that is running now is a message to it, not a second launch. */
+    function joinRunningTeammate(callID: string, args: Record<string, unknown>, child: string | null, owner: string | null, reference: string): boolean {
+      if (!child || !owner || args.task_id !== child || typeof args.prompt !== "string" || !args.prompt.trim()) return false;
+      // Repeating the generated reference carries no new information, only the question whether it runs.
+      taskJoins.set(callID, { sessionID: child, callID: owner, note: args.prompt.startsWith(reference) ? "" : args.prompt });
+      return true;
+    }
+    /** Say which unit is unfinished and the one action that moves it. */
+    function unfinishedUnits(run: OperatorState): string {
+      const open = run.units.filter(unit => unit.status !== "succeeded").map(unit => `${unit.unit.id} is ${unit.status}` +
+        (unit.status === "running" ? unit.directExecution ? `; finish its checks (${unitValidation(unit).join(" ; ")}) in its own session`
+          : "; its Worker is still working, wait for the result"
+          : unit.status === "pending" ? `; start it with ${next} or ${profile.toolPrefix}start_direct_unit`
+            : unit.status === "failed" ? `; continue it with ${profile.toolPrefix}retry_mission_unit or ${planUnits}` : ""));
+      return open.length ? open.join(". ") : `the run is ${run.phase}; read ${status} for its next step`;
+    }
+    function staleChecks(run: OperatorState, blockers: readonly import("./goal-completion.js").CompletionBlocker[]): string {
+      const named = new Set(blockers.map(item => item.criterion_id));
+      const units = run.units.filter(unit => named.has(unit.unit.id)), affected = units.length ? units : run.units;
+      return `Affected: ${affected.map(unit => `${unit.unit.id} (${unitValidation(unit).join(" ; ")})`).join(", ")}. ` +
+        `Call ${planUnits} with executor=self and one unit repeating only these checks, run them, then ${reviewMission}.`;
+    }
+    function followUpHint(run: OperatorState): string {
+      const pending = run.units.find(unit => unit.status === "pending"), failed = run.units.find(unit => unit.status === "failed");
+      return `that Worker has no running unit. ${pending ? `${pending.unit.id} is ready: dispatch the exact Task from ${next}`
+        : failed ? `Continue ${failed.unit.id} with ${profile.toolPrefix}retry_mission_unit, or ${planUnits} for a changed plan`
+          : `Its work is settled: use ${planUnits} for more work, or ${reviewMission} when the requirements are met`}.`;
+    }
     /** Reviewer independence concerns the candidate and its inputs. Diagnostics may use scratch files freely. */
     async function writesReviewCandidate(root: string, tool: string, args: Record<string, unknown>): Promise<boolean> {
       const paths = estimateShellWrites(tool, args, input.directory).paths;
@@ -2570,29 +2598,25 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         const { root } = await missionAuthority(context.sessionID);
         return serializeDispatchTransition(root, () => startDirect(root, context.sessionID));
       } };
-    tools[finishDirectUnit] = { description: "Finish this controller's or admitted Reviewer's direct unit using actual ordered native checks bound to current source. Retains this session for review/coordination or explicit author self-recheck; this is not a native Task terminal, independent Review or Mission acceptance. Missing/failed/stale checks continue here without a Worker.",
-      args: {}, execute: async (_args, context) => {
-        const inline = await directExecution(context.sessionID);
-         const correction = await reviewerCorrection(context.sessionID);
-         const root = inline?.unit.reviewerCorrection
-           ? inline.root : correction?.root ?? (await missionAuthority(context.sessionID)).root;
-         return serializeDispatchTransition(root, async () => {
-            const direct = await activateDirect(context.sessionID) ?? correction;
+    /** Bind this actor's current native checks and settle its direct unit. The caller holds the dispatch transition. */
+    async function settleDirectUnit(root: string, actor: string, correction: Awaited<ReturnType<typeof reviewerCorrection>>,
+      callID: string | undefined, tool: string): Promise<string> {
+            const direct = await activateDirect(actor) ?? correction;
             if (!direct) throw new Error("mission-direct-unit-not-running");
             if (input.nativeBackground && direct.unit.reviewerCorrection) {
-              const held = await continuationNativeIdle(context.sessionID, "dog-reviewer", direct.run.operatorSessionID ?? root,
-                { callID: context.callID, tool: finishDirectUnit });
+              const held = await continuationNativeIdle(actor, "dog-reviewer", direct.run.operatorSessionID ?? root,
+                { callID, tool });
               if (held) return JSON.stringify({ status: "direct-unit-awaits-native-writers", reason: held,
                 next_action: "Retain this unit, reservation and current checks until its native tools, descendants and inboxes settle, then finish_direct_unit here. Do not repeat unchanged checks or launch another writer." });
             }
-            const checks = await runtimeBridge.reviewerCorrectionValidation!(root, direct.unit.callID!, context.sessionID,
+            const checks = await runtimeBridge.reviewerCorrectionValidation!(root, direct.unit.callID!, actor,
              Date.parse(direct.unit.directExecution?.startedAt ?? direct.unit.reviewerCorrection!.admittedAt ?? direct.run.createdAt));
            if (!checks?.ready) return JSON.stringify({ status: "direct-unit-awaits-validation", ...checks,
              next_action: checks?.next_action ?? "Correct the actual failure or run the missing/affected checks in this same session, then finish_direct_unit. Preserve successful current evidence; do not dispatch a validation-only Worker." });
            // A resumed correction Task settles at its native terminal, not at this
            // advisory completion call. Inline/direct execution uses its existing finish path.
            if (direct.unit.directExecution) {
-             const settled = await control!.finishDirectUnit(root, context.sessionID, (direct.unit.reviewerCorrection?.checks ?? direct.unit.directExecution.checks).filter(check =>
+             const settled = await control!.finishDirectUnit(root, actor, (direct.unit.reviewerCorrection?.checks ?? direct.unit.directExecution.checks).filter(check =>
                checks.matched?.some(item => item.callID === check.callID)));
              const saved = (await operators.required(root)).units.find(unit => unit.callID === direct.unit.callID);
              if (settled.disposition !== "succeeded" || !settled.evidence.length || saved?.status !== "succeeded" || !saved.evidence.length) {
@@ -2611,7 +2635,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           // and durable detail references, as default status already does; never rewrite proof.
           return JSON.stringify({ ...compactMissionEvidence(missionPacket(await missions.required(root), run), run, root),
             next_action: `This direct unit is validated; do not repeat passed checks or finish this settled unit again. Continue remaining units with ${startDirectUnit}, or call ${reviewMission} with actual risk tags. Independent Review and Operator final acceptance remain required.` });
-        });
+    }
+    tools[finishDirectUnit] = { description: "Finish this controller's or admitted Reviewer's direct unit using actual ordered native checks bound to current source. Retains this session for review/coordination or explicit author self-recheck; this is not a native Task terminal, independent Review or Mission acceptance. Missing/failed/stale checks continue here without a Worker.",
+      args: {}, execute: async (_args, context) => {
+        const inline = await directExecution(context.sessionID);
+         const correction = await reviewerCorrection(context.sessionID);
+         const root = inline?.unit.reviewerCorrection
+           ? inline.root : correction?.root ?? (await missionAuthority(context.sessionID)).root;
+         return serializeDispatchTransition(root, () => settleDirectUnit(root, context.sessionID, correction, context.callID, finishDirectUnit));
       } };
     const stringList = { type: "array", items: { type: "string" } };
     const missionUnitSchema = { type: "object", additionalProperties: false,
@@ -3149,6 +3180,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           }
           const cancelled = await operators.read(context.sessionID);
           const history = await missionHistory(context.sessionID);
+          await missions.recoverRequest(context.sessionID, history);
           let mission = await missions.start(context.sessionID, requirements, args.intent === "replace" || args.intent === "new", {
               kind: args.kind === "operation" ? "operation" : "implementation", executionHost: input.executionHost,
               context: missionConversationContext(history),
@@ -4703,7 +4735,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
                 typeof args.findings !== "string" || !args.findings.trim()) throw new Error("mission-review-correction-reviewer-not-current");
             if (!run.units.some(unit => unit.unit.write.length)) throw new Error("mission-review-correction-unavailable");
             // Fresh validation is required for successful completion, not permission to repair.
-            if (run.phase !== "awaiting-acceptance" || mission.runID !== run.runID) throw new Error("mission-review-awaits-unit-validation");
+            if (run.phase !== "awaiting-acceptance" || mission.runID !== run.runID) throw new Error(`mission-review-awaits-unit-validation: ${unfinishedUnits(run)}`);
             const findings = /^\s*FINDINGS(?:\s|$)/u.test(args.findings) ? args.findings : `FINDINGS\n${args.findings}`;
             mission = await missions.update(root, item => {
               const current = item.review;
@@ -4810,7 +4842,16 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           if (reconciled.active) return JSON.stringify({ ...missionPacket(mission, await operators.read(root)), status: "review-running",
             next_action: "Join the existing native Reviewer. Its current call and prompt remain authoritative; no replacement, revalidation or new conversation." });
           await control!.currentBudget(root, { reconcileUsage: false });
-          const run = await operators.required(root);
+          let run = await operators.required(root);
+          // Asking for Review already says this author's direct work is done. Settle it from its own
+          // current checks instead of refusing until a separate bookkeeping call is made.
+          if (run.units.some(unit => unit.status === "running" && unit.directExecution?.actor === context.sessionID &&
+              !unit.directExecution.finishedAt && !unit.reviewerCorrection)) {
+            const settled = await settleDirectUnit(root, context.sessionID, undefined, context.callID, reviewMission);
+            run = await operators.required(root);
+            if (run.units.some(unit => unit.status === "running" && unit.directExecution?.actor === context.sessionID)) return settled;
+            mission = await missions.required(root);
+          }
           // Review needs this very same declared occurrence, not a second shell run.
           // An active Worker remains the sole writer and its native result is the only proof.
           const running = !run.fabric && run.phase === "running" ? run.units.filter(unit => unit.status === "running") : [];
@@ -4839,13 +4880,13 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             const terminal = await missionWorkerTerminalProof(root, currentMission, run, attempt);
             if (terminal.status !== "ready") throw new Error(`mission-review-terminal-unreconciled:${terminal.reason}`);
           }
-           if (run.phase !== "awaiting-acceptance") throw new Error("mission-review-awaits-unit-validation");
+           if (run.phase !== "awaiting-acceptance") throw new Error(`mission-review-awaits-unit-validation: ${unfinishedUnits(run)}`);
            await assertCorrectionValidation(run);
           // A source fingerprint alone would let a fresh Reviewer assess an edit against an old
           // Worker's successful check. Reuse the completion snapshot instead of adding a check run.
           const readiness = await operatorCompletionReadiness(root, run);
           if (readiness.blockers.some(item => item.reason === "source-changed" || item.reason === "candidate-changed" || item.reason === "missing-evidence")) {
-            throw new Error("mission-review-awaits-current-validation: revalidate the changed candidate in the same mission before Review");
+            throw new Error(`mission-review-awaits-current-validation: revalidate the changed candidate in the same mission before Review. ${staleChecks(run, readiness.blockers)}`);
           }
           if (run.fabric) {
             if (!readiness.ready) throw new Error("mission-fabric-awaits-current-unit-proof");
@@ -4887,7 +4928,11 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
              if (mission.authorContinuation?.reviewerQuote && (!fixedReviewer || explicitReviewer && explicitReviewer !== fixedReviewer)) {
                throw new Error("mission-review-requested-reviewer-unavailable: retain the user's choice; do not silently select another Reviewer");
              }
-             const selectedReviewer = explicitReviewer ?? fixedReviewer;
+             // A Reviewer from another owner cannot be continued. Unless the user named that Reviewer,
+             // an independent look matters more than which conversation provides it.
+             const unavailableReviewer = explicitReviewer && !fixedReviewer && !await ownedReviewer(root, mission, explicitReviewer)
+               ? explicitReviewer : undefined;
+             const selectedReviewer = unavailableReviewer ? undefined : explicitReviewer ?? fixedReviewer;
              if (selectedReviewer) {
                if (!await ownedReviewer(root, mission, selectedReviewer)) throw new Error("mission-review-selected-reviewer-unavailable");
                mission = await restoreReviewAuthorship(root, mission, selectedReviewer);
@@ -4897,7 +4942,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
                  if (idle) throw new Error(`mission-review-requested-reviewer-unavailable:${idle}`);
                }
              }
-            const independentRequested = secondReview || args.mode === "independent" ||
+            const independentRequested = secondReview || args.mode === "independent" || unavailableReviewer !== undefined ||
               selectedReviewer !== undefined && missionReviewIndependent(mission, selectedReviewer);
              const selfRecheck = !independentRequested && (args.mode === "self-recheck" || !!correction ||
                (selectedReviewer ?? retainedReviewer) !== undefined && !missionReviewIndependent(mission, selectedReviewer ?? retainedReviewer));
@@ -5008,6 +5053,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           const automaticTruncation = source.truncatedSource.length ? { automatic_truncated_source: source.truncatedSource,
             ...(source.truncatedEvidence.length ? {} : { evidence_hint: "Automatic source excerpts were clipped. Dispatch the Reviewer; it can read/search relevant files directly. No excerpt-repair round is needed." }) } : {};
           return JSON.stringify(task ? { status: selfRecheck ? "self-recheck-required" : "review-required", task: missionReviewTask(reviewed),
+            ...(unavailableReviewer ? { reviewer_note: `${unavailableReviewer} does not belong to this Mission's session, so an independent Reviewer was prepared instead.` } : {}),
             ...automaticTruncation,
             ...(source.truncatedEvidence.length ? { truncated_evidence: source.truncatedEvidence,
               next_action: "Dispatch the Reviewer; it can read the clipped ranges directly. No Worker or new validation is needed to expose source." } : {}) }
@@ -5061,13 +5107,19 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
     async function assertMissionReview(root: string, mission: OperatorMission) {
       const run = await operators.required(root), review = mission.review;
       await assertCorrectionValidation(run);
-      if (!review || review.runID !== run.runID || !missionReviewAccepted(review) ||
-          (!missionReviewIndependent(mission, review.child) && !["skipped-low-risk", "self-rechecked"].includes(review.verdict)) ||
+      const refuse = (reason: string): never => { throw new Error(`mission-review-required-or-stale: ${reason}`); };
+      if (!review) return refuse(`no review is recorded; call ${reviewMission}, or record a genuinely low-risk skip with risk_tags=[]`);
+      if (review.runID !== run.runID) return refuse(`the recorded review covers an earlier plan; call ${reviewMission} for the current candidate`);
+      if (!missionReviewAccepted(review)) return refuse(review.verdict === "pending" ? "the Reviewer has not finished; wait for its result"
+        : `the review reported ${review.verdict}; correct the findings with ${repairReview} or ${planUnits}`);
+      if ((!missionReviewIndependent(mission, review.child) && !["skipped-low-risk", "self-rechecked"].includes(review.verdict)) ||
           (review.verdict === "self-rechecked" && !(mission.corrections?.some(item => item.runID === run.runID &&
             item.author === review.child && item.status === "ready" && JSON.stringify(item.selfRecheck) === JSON.stringify(review.selfRecheck)) ||
             review.child && mission.sourceAuthors?.includes(review.child) && review.selfRecheck?.author === review.child &&
-            review.selfRecheck.runID === run.runID && review.selfRecheck.source === review.source && review.selfRecheck.nativeOutcome === "completed")) ||
-          review.source !== (await missionReviewSource(input.directory, run, review.evidence, mission.reviewBaseline, mission.reviewScope)).fingerprint) throw new Error("mission-review-required-or-stale");
+            review.selfRecheck.runID === run.runID && review.selfRecheck.source === review.source && review.selfRecheck.nativeOutcome === "completed"))) return refuse(`the review was not independent of the author; call ${reviewMission} with mode=independent`);
+      if (review.source !== (await missionReviewSource(input.directory, run, review.evidence, mission.reviewBaseline, mission.reviewScope)).fingerprint) {
+        return refuse(`reviewed files changed after the review; call ${reviewMission} again for the current candidate. Unchanged checks need no rerun`);
+      }
     }
     tools[submitMission] = { description: "Coordinator: return only a completion candidate, a user-only decision, or a proven external/scope/budget blocker. Continue ordinary investigation, scope extensions and corrections yourself. Unit progress is published automatically without waking Operator.",
       args: { status: { type: "string", enum: ["ready", "needs-decision", "blocked"] } as never, summary: stringSchema,
@@ -5586,6 +5638,10 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
               throw new Error(`mission-author-continuation-not-authorized:${proof.reason ?? "predecessor_author_changed"}; ${continuationHint}`);
             }
           }
+          if (input.nativeBackground && joinRunningTeammate(request.callID, args, current.dispatchOpen ? current.coordinator : null, current.callID, MISSION_REFERENCE)) return;
+          // An earlier Mission's Coordinator cannot own this one. The current reference already
+          // carries the retained context, so start its Coordinator instead of refusing the Task.
+          if (current.coordinator === null && !current.authorContinuation && args.task_id && args.prompt === missions.task(current).prompt) delete args.task_id;
           await missions.admit(root, request.callID, args);
           // A replacement may have retired the previous grant. Only the exact,
           // freshly re-proven and admitted continuation can reactivate this child.
@@ -5743,6 +5799,17 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           return;
         }
         const state = await operators.read(root);
+        if (request.tool === "task" && args.subagent_type === profileAgent(profile, "dog-worker") && state && mission?.runID === state.runID &&
+            request.sessionID === (mission.coordinator ?? root)) {
+          const current = state.units.find(unit => unit.status === "running" && !unit.directExecution && unit.childSessionID === args.task_id);
+          if (input.nativeBackground && current && joinRunningTeammate(request.callID, args, current.childSessionID, current.callID, OPERATOR_TASK_REFERENCE)) return;
+          // The generated reference starts the pending unit; naming an earlier Worker beside it is not another unit.
+          const pending = state.units.find(unit => unit.status === "pending" && !unit.repairValidation && !unit.reviewerCorrection);
+          if (pending && args.task_id && operators.matchesRecordedWorkerTask(state, pending.unit.id, { ...args, task_id: undefined })) delete args.task_id;
+          else if (args.task_id && !current && !state.units.some(unit => operators.matchesRecordedWorkerTask(state, unit.unit.id, args))) {
+            throw new Error(`operator-unit-not-authorized: ${followUpHint(state)}`);
+          }
+        }
         const delegated = request.tool === "task" && (args.subagent_type === profileAgent(profile, "dog-worker") || correctionTask) &&
           state !== undefined && ["prepared", "running"].includes(state.phase);
         // An old Mission Task must not fall through as an unowned ordinary Task

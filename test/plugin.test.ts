@@ -12527,7 +12527,7 @@ test("session denial signatures normalize command whitespace without merging com
     );
     await expectActionableCommandDenial(() => invoke("node -e write"), "executable-not-allowlisted");
     await assert.rejects(invoke("  node   -e   write  "), (error: any) => error.reason === "repeated-denial" &&
-      /retry blocked\. Cause: Write denied for "segment=node -e write; cause=executable-not-allowlisted;/u.test(error.message));
+      /retry blocked\. Cause: Write denied for "segment=node\s+-e\s+write; cause=executable-not-allowlisted;/u.test(error.message));
     await expectActionableCommandDenial(() => invoke("node -e other-write"), "executable-not-allowlisted");
     await expectMessage(
       () => invoke("echo blocked > blocked.txt"),

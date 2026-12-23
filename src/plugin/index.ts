@@ -248,7 +248,9 @@ export interface OpenCodeHooks {
   /** Read-only recovery of a retained host result; never repeats Task settlement or validation. */
   backgroundResult?: (parent: string, callID: string, child: string, promptID?: string) => Promise<string | undefined>;
   /** Native transport joins an already-running Task instead of submitting a duplicate prompt. */
-  nativeTaskJoin?: (callID: string, consume?: boolean) => { sessionID: string; callID: string; output?: string; status?: "running" | "completed" } | undefined;
+  nativeTaskJoin?: (callID: string, consume?: boolean) => { sessionID: string; callID: string; output?: string; status?: "running" | "completed";
+    /** Information for the already running child, delivered into its current run instead of starting another. */
+    note?: string } | undefined;
   event?: (input: { event: OpenCodeEvent }) => Promise<void>;
   "permission.ask"?: (
     input: { permission: string; patterns: string[]; sessionID?: string },

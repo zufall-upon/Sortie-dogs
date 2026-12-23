@@ -120,7 +120,7 @@ export interface OperatorRepairValidationRetrySource {
   readonly repairFingerprint: string;
   readonly binding: OperatorRepairValidationRetryBinding;
 }
-const OPERATOR_TASK_REFERENCE = "SORTIE_OPERATOR_TASK_REF";
+export const OPERATOR_TASK_REFERENCE = "SORTIE_OPERATOR_TASK_REF";
 const OPERATOR_DELEGATE_TASK_REFERENCE = "SORTIE_OPERATOR_DELEGATE_REF";
 const REPAIR_VALIDATION_STALE_PROOF_DECISION = "operator-contract-repair-validation-incomplete:operator-recovery-proof-unavailable-or-stale";
 const PROCESS_REPLACEMENT_DECISION = "operator-process-remediation-replacement-required";

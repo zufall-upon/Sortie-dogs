@@ -1596,7 +1596,10 @@ test("generated proof retains negative constraints and omitted requirements, and
   assert.deepEqual(handoff.ext["sortie-dogs/acceptance-continuity"].criteria, inferred.acceptance);
   assert.deepEqual(handoff.ext["sortie-dogs/unit-coverage"].indices, [0, 1]);
   assert.equal(run.phase, "prepared", "scheduling all requirements is not completion evidence");
-  assert.throws(() => missionPlan(mission, [unit, { ...unit, validation: ["node other.mjs"] }]), /splitting multiple requirements/);
+  for (const requirement_ids of [undefined, [], ["R9"]]) {
+    const split = missionPlan(mission, [{ ...unit, requirement_ids }, { ...unit, title: "Other", write: ["other.txt"], validation: ["node other.mjs"], requirement_ids: ["R2"] }]);
+    assert.deepEqual(split.units.map(item => item.acceptance_indices), [[0, 1], [1]], "an unnamed relation keeps the whole request in view");
+  }
   const related = { ...unit, requirement_ids: ["R1", "R2"] };
   const plan = missionPlan(mission, [related]);
   assert.deepEqual(plan.acceptance, ["Fix result", "Do not change tests"]);

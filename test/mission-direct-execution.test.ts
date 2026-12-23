@@ -367,7 +367,7 @@ if (spawnSync(process.execPath, ['emit.mjs'], {stdio:'inherit'}).status !== 0) p
       const next = JSON.parse(await hooks.tool!.sortie_v010_start_mission.execute({ requirements: ["Validated fixed result"] }, { sessionID: "root" }));
       if (actor === "coordinator") {
         await assert.rejects(hooks["tool.execute.before"]!({ tool: "task", sessionID: "root", callID: "old-resume" },
-          { args: { ...next.task, task_id: actor } }), /mission-dispatch-not-authorized/,
+          { args: { ...next.task, prompt: "Resume the cancelled work", task_id: actor } }), /mission-dispatch-not-authorized/,
         "cancellation recovery never authorizes redispatch of the old Coordinator");
       }
       const replacement = JSON.parse(await hooks.tool!.sortie_v010_plan_units.execute({ executor: "self", units: [{ ...declaration,
