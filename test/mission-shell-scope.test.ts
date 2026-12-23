@@ -60,10 +60,11 @@ test("deleting existing out-of-scope contents needs the path named first; scratc
   await assert.rejects(f.shell("target=user; rm -rf \"$target\""), /deletes existing contents/);
   assert.deepEqual(await f.shell("rm -rf src/old && rm -rf missing-directory"), ["missing-directory"]);
   await assert.rejects(f.shell("rm user/own.txt"), /deletes existing contents outside the unit's write scope.*expand_unit/, "one regular file is just as gone");
-  // Diagnostics the author left behind after the unit was bound are its own to clean up.
+  // A diagnostic file left behind after the unit was bound is its author's to clean up; a directory can hold anybody's work.
   await new Promise(wait => setTimeout(wait, 50));
-  await mkdir(join(f.root, "scratch")); await writeFile(join(f.root, "debug.log"), "mine\n");
-  assert.deepEqual(await f.shell("rm -rf scratch debug.log"), ["scratch", "debug.log"]);
+  await mkdir(join(f.root, "recent")); await writeFile(join(f.root, "debug.log"), "mine\n");
+  assert.deepEqual(await f.shell("rm debug.log"), ["debug.log"]);
+  await assert.rejects(f.shell("rm -rf recent"), /deletes existing contents/);
 }));
 
 test("Git checks follow the directory the command moved to", posix, async () => fixture(async f => {

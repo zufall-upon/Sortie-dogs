@@ -2614,9 +2614,9 @@ export async function createWriteGate(project: ProjectPaths, value: unknown, too
         try { await checkPath(path); }
         catch (error) {
           if (!(error instanceof WriteDeniedError)) throw error;
-          // Whatever appeared since this unit was bound is its own scratch; older contents are somebody's.
+          // A single file that appeared since this unit was bound is its own scratch. A directory can hold anybody's work.
           if (extracted.removedPaths?.includes(index) && (/[*?\[]/u.test(path) || await lstat(absolute).then(value =>
-              value.birthtimeMs < openedAt && (value.isDirectory() || !scratch.some(root => isWithin(root, absolute) && !isWithin(root, project.root))), () => false))) {
+              value.isDirectory() || value.birthtimeMs < openedAt && !scratch.some(root => isWithin(root, absolute) && !isWithin(root, project.root)), () => false))) {
             error.message = `Write denied for "${safePath(path)}": this deletes existing contents outside the unit's write scope. ` +
               "If they belong to this work, add the path (dir/** for a directory) with expand_unit and rerun; otherwise leave them.";
             throw error;
