@@ -19,7 +19,7 @@ import { reportText, resolveReportLocale } from "./report-locale.js";
 import { sanitizeTerminalReport, terminalRunOutcome } from "./run-metrics.js";
 import { normalizeCommand, canonicalObservedValidationMembers, createProjectPaths, createWriteGate, estimateShellWrites, extractWritePaths, isShellTool, writeScopesOverlap, WriteDeniedError } from "./gate.js";
 import { normalizeExecutionScope, normalizeManifestScope, normalizeRelativePath } from "../core/path.js";
-import { OperatorMissionRuntime, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewIndependent, missionReviewScope, missionReviewTask,
+import { OperatorMissionRuntime, mergedMissionUnits, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewIndependent, missionReviewScope, missionReviewTask,
   missionCommandOutcome, missionConversationContext, missionExecutionComplete, missionExecutionRecoveryAction, missionExecutionStatus, missionOperationCommandMatch,
   missionOperationBlocksLaunch, missionOperationCommandDecorated, missionOperationCommandRebind, missionOperationDirectoryMatch, missionOperationInputHash, missionOperationRecoveryUnresolved,
   missionOperationSummary, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, MISSION_REFERENCE, type OperatorMission } from "../core/operator-mission.js";
@@ -2651,7 +2651,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       properties: { title: { type: "string" }, objective: { type: "string", description: "Target or corrective delta, about 2000 characters. Do not copy the original request. Carry the remaining action, not a routine reconfirmation of supplied facts, setup or instructions. References are available for relevant gaps, not mandatory rereads. Longer authored instructions are preserved separately without a retry gate." },
         read: { ...stringList, description: "Known inputs that affect validation, not an allowlist or a checklist to reread. Avoid guessed AGENTS.md paths and whole live session/database/log trees just to inspect them; reuse already supplied instructions and known context." }, write: stringList,
         validation: { ...stringList, description: "Meaningful commands using observed repository test paths and runner conventions, not guessed filenames. Reuse already discovered recipes; when unknown, locate the relevant test or repository script with ordinary read/search before declaring it. This is planning guidance, not new approval or proof of execution; native checks still establish acceptance." },
-        validation_cwd: { type: "object", additionalProperties: { type: "string" }, description: "Exact cwd per declared command; omitted commands use project_root. Registration-only correction of your active direct unit keeps the same admission and budget and requires new native checks, not historical proof." },
+        work_directory: { type: "string", description: "Directory this unit works in when it is not the session's project folder, such as a checkout on another drive or a worktree. Its relative read/write paths and its checks then use that directory." },
+        validation_cwd: { type: "object", additionalProperties: { type: "string" }, description: "Exact cwd per declared command; omitted commands use work_directory, or project_root without one. Registration-only correction of your active direct unit keeps the same admission and budget and requires new native checks, not historical proof." },
         requirement_ids: { ...stringList, description: "Related requirement IDs. A single unit inherits all requirements when omitted; specify coverage when splitting work across units." } },
       required: ["title", "objective", "write", "validation"] };
     tools[extendMissionBudget] = { description: "Root-only: after the user explicitly approves a cumulative Worker-unit increase, extend the same active Mission's host goal budget. max_units is the new cumulative total, not an increment. Preserve consumed/reserved units, requirements and execution; this does not dispatch a Worker or change the campaign cost cap. Read operator_status for the exact mission ID and counters, then resume its existing Coordinator.",
@@ -5263,6 +5264,19 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         } catch { return result; }
       };
     }
+    const planning = tools[planUnits]!, planExecute = planning.execute;
+    planning.execute = async (args, context) => {
+      const result = await planExecute(args, context), units = (args as Record<string, unknown>).units;
+      if (!Array.isArray(units) || units.length < 2) return result;
+      try {
+        const packet: unknown = JSON.parse(result), root = await rootFor(context.sessionID);
+        const run = root ? await operators.read(root) : undefined;
+        if (!record(packet) || !run || packet.run_id !== run.runID) return result;
+        const merged = mergedMissionUnits(units, { units: run.units.map(unit => unit.unit) });
+        return merged.length ? JSON.stringify({ ...packet, merged_units: merged,
+          merged_units_reason: "Units with the same final validation command are one proof, so they run as one unit in one context. For separate parts, plan one at a time with executor worker and plan the next after it returns." }) : result;
+      } catch { return result; }
+    };
     const displayedWork = new Map<string, string>();
     const hooks: OpenCodeHooks & { config(config: Record<string, unknown>): Promise<void> } = {
       nativeTaskJoin: (callID, consume = true) => { const joined = taskJoins.get(callID); if (consume) taskJoins.delete(callID); return joined; },

@@ -1,7 +1,9 @@
 import { toolSchema, legacyToolArgs } from "./tool-schema.js";
 import type { OpenCodeHooks, OpenCodePlugin } from "./index.js";
 import { SortieDogsV010Plugin } from "./profiled.js";
-import { bindMissionProgress, missionProgressReader } from "./mission-progress.js";
+import { bindMissionProgress, missionProgressReader, publishMissionProgress } from "./mission-progress.js";
+import { NestedCalls } from "./nested-calls.js";
+import { clearProviderWait, providerWaitLabel, providerWaits, waitForProvider } from "./provider-waits.js";
 import { cachedWorkProgress, forgetWorkSession, retainWorkDirectory, workRootForActor } from "../core/work-quantity-observations.js";
 import { formatWorkQuantity } from "../core/work-quantity.js";
 import { owningServiceMessageList, owningServiceSessionList, owningServiceSessionActive, owningServiceSessionInbox } from "./v2-session-history.js";
@@ -19,6 +21,7 @@ import { runtimeAssets as reviewerAssets } from "../runtime-assets-v010.js";
 import { MISSION_RESULT_HOLD_POLICY, MISSION_REFLECTION_WORKFLOW, LEGACY_MISSION_REFLECTION_WORKFLOW } from "../runtime-mission-assets.js";
 import agentToolRegistry from "./frontierharness-agent-tool-registry.json" with { type: "json" };
 import { canonicalAgent, V010_RUNTIME_PROFILE } from "../core/runtime-profile.js";
+import { OperatorMissionRuntime } from "../core/operator-mission.js";
 import { MissionGripController } from "./grip.js";
 
 export const V010_AGENT_TOOL_REGISTRY = agentToolRegistry;
@@ -87,7 +90,7 @@ export interface OpenCodeV2Context {
     interrupt(input: JsonObject): Promise<unknown>;
     switchAgent(input: JsonObject): Promise<unknown>;
     switchModel(input: JsonObject): Promise<unknown>;
-    hook(name: "prompt" | "context" | "compaction", callback: (event: JsonObject) => Promise<void> | void): Promise<Registration>;
+    hook(name: "prompt" | "context" | "compaction" | "retry", callback: (event: JsonObject) => Promise<void> | void): Promise<Registration>;
   };
   readonly message?: { list(input: JsonObject): Promise<unknown> };
   readonly storage?: {
@@ -213,7 +216,7 @@ async function legacyMessages(context: OpenCodeV2Context, id: string,
       : context.session.context({ sessionID: id }),
   ]);
   const agent = record(info) ? string(info.agent) : undefined;
-  const native = array(history);
+  const native = await new NestedCalls(context.storage).project(id, array(history));
   const converted = native.flatMap(value => {
     const converted = legacyMessage(value, id, agent);
     return converted === undefined ? [] : [converted];
@@ -250,7 +253,7 @@ async function legacyMessages(context: OpenCodeV2Context, id: string,
 async function recentLegacyMessages(context: OpenCodeV2Context, id: string): Promise<JsonObject[]> {
   const [info, history] = await Promise.all([context.session.get({ sessionID: id }), context.session.context({ sessionID: id })]);
   const agent = record(info) ? string(info.agent) : undefined;
-  return array(history).slice(-8).flatMap(value => {
+  return (await new NestedCalls(context.storage).project(id, array(history).slice(-8))).flatMap(value => {
     const converted = legacyMessage(value, id, agent);
     return converted === undefined ? [] : [converted];
   });
@@ -826,13 +829,42 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
           finally { deferred = await reconcileCorrectionPermissions(String(execution.sessionID ?? ""), name === "sortie_v010_operator_status"); }
           if (name !== "sortie_v010_operator_status") return { content };
           const status: unknown = JSON.parse(content);
+          const waits = record(status) ? providerWaits(workRootForActor(context.location.directory, String(execution.sessionID)) ?? String(execution.sessionID)) : [];
           return { content: record(status) ? serializeOperatorStatus({ ...status,
+            ...(waits.length ? { provider_waits: waits, provider_waits_note: "These sessions are not working: their model provider refused them. " +
+              "A waiting one resumes by itself at resumes_at in the same context; do not dispatch a replacement. A stopped one needs its reason resolved first." } : {}),
             runtime: { ...loadedAdapter, host_version: context.app?.version ?? null,
               ...(deferred.length ? { reviewer_correction_recovery: deferred } : {}) } }) : content };
         } });
     }
   });
+  const nested = new NestedCalls(context.storage);
+  // Reported by operator_status and the Task title while a provider limit, not the Mission, holds the work.
+  const missionRuntime = new OperatorMissionRuntime(context.location.directory, V010_RUNTIME_PROFILE);
+  try {
+    await context.session.hook("retry", async event => {
+      let root: string | undefined, id = string(event.sessionID);
+      for (let depth = 0; id && depth < 4; depth += 1) {
+        const info = await context.session.get({ sessionID: id }).catch(() => undefined);
+        if (!record(info)) break;
+        root = id; id = string(info.parentID);
+      }
+      const mission = root ? await missionRuntime.read(root).catch(() => undefined) : undefined;
+      waitForProvider(event, mission && !["completed", "cancelled"].includes(mission.phase) ? root : undefined);
+      const label = root && providerWaitLabel(root);
+      if (label) await publishMissionProgress(root!, { description: `🐾 ${label}`, sortie_progress: { provider_waits: providerWaits(root!) } });
+    });
+  } catch (error) {
+    // Hosts without this hook keep their own retry behavior.
+    console.warn("[sortie-dogs-v010] Provider wait unavailable", error instanceof Error ? error.message : "unknown");
+  }
   if (hooks["tool.execute.before"]) await context.tool.hook("execute.before", async event => {
+    if (!nested.owns(event)) return beforeTool(event);
+    const ran = await nested.started(event);
+    try { await beforeTool(event); }
+    catch (error) { await nested.refused(event, ran, error); throw error; }
+  });
+  async function beforeTool(event: JsonObject): Promise<void> {
     await grip.before(event);
     await background.resume(String(event.sessionID ?? ""));
     if (event.tool === "subagent" && record(event.input) && event.input.agent === "dog-reviewer-v010" &&
@@ -897,8 +929,11 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
       if (typeof event.input.model === "string") explicitlySelectedChildren.add(key);
       else explicitlySelectedChildren.delete(key);
     }
-  });
+  }
   await context.tool.hook("execute.after", async event => {
+    try { await afterTool(event); } finally { if (nested.owns(event)) await nested.settled(event); }
+  });
+  async function afterTool(event: JsonObject): Promise<void> {
     const heldDirection = await grip.after(event);
     const result = record(event.result) ? event.result : {};
     const mapped: JsonObject = { status: event.status, output: toolContentText(result.content), metadata: result.metadata ?? event.error };
@@ -935,7 +970,7 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
     }
     await background.checkpoint(String(event.sessionID));
     if (!running && typeof mapped.output === "string" && event.status === "completed") event.result = replaceToolContent(result, mapped.output);
-  });
+  }
   if (hooks["chat.message"]) await context.session.hook("prompt", async event => {
     const info = await context.session.get({ sessionID: String(event.sessionID ?? "") });
     if (!record(info) || !record(event.prompt)) return;
@@ -1163,7 +1198,9 @@ export function createSortieDogsV2Plugin(legacyFactory: OpenCodePlugin = SortieD
             if (event.type === "session.execution.interrupted") {
               await hooks.event?.({ event: { type: "session.interrupted", properties: { sessionID: id } } });
             }
+            if (["session.execution.started", "session.execution.succeeded", "session.execution.interrupted", "session.deleted"].includes(String(event.type))) clearProviderWait(id);
             if (event.type === "session.deleted") {
+              await new NestedCalls(context.storage).forget(id);
               await context.storage?.remove?.(childSelectionKey(id));
               liveState.delete(id);
               await context.storage?.remove?.(liveStateKey(id));

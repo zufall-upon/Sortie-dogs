@@ -205,3 +205,19 @@ test("public submission retains purpose observations but invalid optional input 
   assert.equal(saved.submission!.status, "blocked");
   assert.notEqual(saved.phase, "completed");
 }));
+
+test("a handoff view leaves out dispatch text it already carries and keeps recent calls recognizable", () => {
+  const source = { session_id: "s", path: "/state/context.json", sha256: "x", entries: 3, observed_at: "2026-01-01T00:00:00Z", history_available: true };
+  const tools = Array.from({ length: 9 }, (_, index) => ({ tool: "shell", call_id: `call-${index}`, status: "completed",
+    input: { command: `check ${index}` }, output: "line\n".repeat(400) }));
+  const view = missionContextView(source as any, [
+    { id: "dispatch", role: "user", text: `mission_id: mission-1\nproject_root: /w\n${"requirement ".repeat(900)}`, tools: [] },
+    { id: "said", role: "user", text: "Keep the old format", tools: [] },
+    { id: "work", role: "assistant", text: "Done with the parser", tools },
+  ] as any);
+  assert.deepEqual(view.conversation.map(entry => entry.id), ["said", "work"]);
+  assert.deepEqual(view.recent_tools.map(item => item.call_id), ["call-4", "call-5", "call-6", "call-7", "call-8"]);
+  assert.equal(view.omitted_tool_entries, 4);
+  assert.ok(view.recent_tools.every(item => item.truncated && item.detail_ref.path === source.path));
+  assert.ok(JSON.stringify(view).length < 5_000);
+});

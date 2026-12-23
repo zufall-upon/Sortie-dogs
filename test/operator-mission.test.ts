@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { OperatorMissionRuntime, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewTask,
+import { OperatorMissionRuntime, missionAcceptanceSummary, missionPacket, mergedMissionUnits, missionPlan, missionReviewAccepted, missionReviewTask, missionTitle,
   missionCommandOutcome, missionConversationContext, missionExecutionStatus, missionReviewTraces, missionReviewVerdict } from "../dist/core/operator-mission.js";
 import { OperatorRuntime } from "../dist/core/operator-runtime.js";
 import { V010_RUNTIME_PROFILE } from "../dist/core/runtime-profile.js";
@@ -1626,9 +1626,43 @@ test("mission validation preserves repeated required occurrences and the final p
     { ...unit, requirement_ids: ["R2"], validation: ["node adjacent.mjs", "node check.mjs"] },
   ]);
   assert.equal(merged.units.length, 1, "coalescing a proof milestone does not create another execution unit");
-  assert.deepEqual(merged.units[0]!.validation, ["node adjacent.mjs", "node check.mjs", "node adjacent.mjs", "node check.mjs"],
-    "coalescing preserves each original ordered validation occurrence too");
+  assert.deepEqual(merged.units[0]!.validation, ["node adjacent.mjs", "node check.mjs"],
+    "one finished candidate does not need the same check once per merged unit");
+  const mixed = [
+    { ...unit, title: "Colors", validation: ["node colors.mjs", "node check.mjs"] },
+    { ...unit, title: "Export", validation: ["node export.mjs", "node check.mjs"] },
+    { ...unit, title: "Docs", validation: ["node docs.mjs"] },
+  ];
+  const combined = missionPlan(mission, mixed);
+  assert.deepEqual(combined.units.map(item => item.validation), [["node colors.mjs", "node export.mjs", "node check.mjs"], ["node docs.mjs"]]);
+  assert.match(combined.units[0]!.objective, /; Export: /u);
+  assert.deepEqual(mergedMissionUnits(mixed, combined), [{ unit_id: "unit-1", titles: ["Colors", "Export"] }]);
+  assert.deepEqual(mergedMissionUnits([mixed[0], mixed[2]], missionPlan(mission, [mixed[0], mixed[2]])), []);
 }));
+
+test("a unit can name the directory it works in", async () => fixture(async directory => {
+  const missions = new OperatorMissionRuntime(directory, V010_RUNTIME_PROFILE);
+  await missions.capture("root", { id: "u1", text: "Fix the other checkout" });
+  const mission = await missions.start("root", ["Fix the other checkout"]);
+  const other = join(directory, "..", "other-checkout"), slashed = resolve(other).replaceAll("\\", "/");
+  const plan = missionPlan(mission, [{ ...unit, work_directory: other, read: ["./check.mjs"], write: ["src/a.ts", "."],
+    validation: ["node check.mjs", "node sub.mjs"], validation_cwd: { "node sub.mjs": "sub" } }], directory);
+  assert.deepEqual(plan.units[0]!.read, [`${slashed}/check.mjs`]);
+  assert.deepEqual(plan.units[0]!.write, [`${slashed}/src/a.ts`, `${slashed}/**`]);
+  assert.deepEqual(plan.units[0]!.validation_cwd, { "node sub.mjs": join(resolve(other), "sub"), "node check.mjs": resolve(other) });
+  const plain = missionPlan(mission, [{ ...unit, work_directory: "" }], directory);
+  assert.deepEqual(plain.units, missionPlan(mission, [unit], directory).units, "an omitted directory changes nothing");
+}));
+
+test("a Mission title is a recognizable name, not a sentence cut mid-word", () => {
+  assert.equal(missionTitle("配色を固定できるようにする。そのほか、描画も速くする。"), "配色を固定できるようにする");
+  assert.equal(missionTitle("\n## Fix the exporter. Then update docs."), "Fix the exporter");
+  assert.equal(missionTitle("Update v0.6.0 settings"), "Update v0.6.0 settings");
+  const long = missionTitle("設定画面で選んだ配色を、アプリを閉じても残るように保存して、次に開いたときも同じ配色で表示し、さらに読み込み中の画面にも同じ配色を使って、途中で白く光らないように直す");
+  assert.ok([...long].length <= 81);
+  assert.match(long, /同じ配色を使って…$/u);
+  assert.match(missionTitle(`Add ${"word ".repeat(40)}`), /word…$/u);
+});
 
 test("mission replan archives failed execution, keeps original acceptance and binds a fresh bounded scope", async () => fixture(async directory => {
   const missions = new OperatorMissionRuntime(directory, V010_RUNTIME_PROFILE);

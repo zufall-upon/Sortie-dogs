@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { join, resolve, win32 } from "node:path";
+import { isAbsolute, join, resolve, win32 } from "node:path";
 import { normalizeExecutionScope } from "./path.js";
 import { parseOperatorPlan, operatorUnitEntrypoint, unitValidation, unitValidationCwd, type OperatorPlan, type OperatorState, type OperatorTask, type OperatorRuntime } from "./operator-runtime.js";
 import { profileAgent, type RuntimeProfile } from "./runtime-profile.js";
@@ -978,7 +978,7 @@ export class OperatorMissionRuntime {
     });
   }
   task(state: OperatorMission): OperatorTask {
-    return { subagent_type: profileAgent(this.profile, "dog-operator"), description: state.requirements[0]!.text.slice(0, 100),
+    return { subagent_type: profileAgent(this.profile, "dog-operator"), description: missionTitle(state.requirements[0]!.text),
       prompt: `${MISSION_REFERENCE}${JSON.stringify({ r: state.root, m: state.id, h: digest(JSON.stringify(state.requirements)) })}`,
       ...(state.coordinator ?? state.authorContinuation?.child ? { task_id: state.coordinator ?? state.authorContinuation!.child } : {}) };
   }
@@ -1056,6 +1056,19 @@ export class OperatorMissionRuntime {
   }
 }
 
+/** A name a person can recognize: the first sentence, shortened at a word or clause rather than inside one. */
+export function missionTitle(text: string, limit = 80): string {
+  const line = text.split(/\r?\n/u).map(item => item.replace(/^[\s#>*・-]+/u, "").trim()).find(Boolean) ?? text.trim();
+  const sentence = /^.{8,}?(?:[。！？]|[.!?](?=\s))/u.exec(line)?.[0] ?? line;
+  const characters = [...sentence.replace(/[。.]$/u, "")];
+  if (characters.length <= limit) return characters.join("");
+  const head = characters.slice(0, limit).join("");
+  const cut = Math.max(...["、", "，", "；", "）", "」", ", ", "; ", " "].map(mark => head.lastIndexOf(mark) + (/[）」]/u.test(mark) ? 1 : 0)));
+  return `${(cut >= limit / 3 ? head.slice(0, cut) : head).trimEnd()}…`;
+}
+
+const finalCheckKey = (validation: readonly string[], cwd: unknown): string => JSON.stringify([validation.at(-1), cwd ?? {}]);
+
 /** The model supplies only useful unit facts; IDs, proof projection and control documents are generated here. */
 export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?: string): OperatorPlan {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) throw new Error("mission-units: declare 1..32 units");
@@ -1066,6 +1079,12 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
       if (typeof value[field] !== "string" || !value[field].trim()) throw new Error(`mission-unit-${index + 1}: ${field} required`);
       return field === "objective" ? value[field] : value[field].replace(/[\r\n]+/gu, " ");
     };
+    if (value.work_directory !== undefined && value.work_directory !== "" && (typeof value.work_directory !== "string" || !projectRoot)) {
+      throw new Error(`mission-unit-${index + 1}: work_directory must be a directory path`);
+    }
+    // Elsewhere than the session folder: relative paths and checks of this unit mean that directory.
+    const workDirectory = typeof value.work_directory === "string" && value.work_directory.trim()
+      ? resolve(projectRoot!, value.work_directory.trim()) : undefined;
     const paths = (field: string): string[] => {
       const entries = value[field] ?? [];
       if (!Array.isArray(entries) || !entries.every(item => typeof item === "string")) throw new Error(`mission-unit-${index + 1}: ${field} must be paths`);
@@ -1074,7 +1093,10 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
         // Resolve this shorthand only at the host boundary; saved plans, prohibitions and
         // native permissions still use the exact directory scope, never an inferred grant.
         const rootScope = [".", "./", ".\\", "./**", ".\\**"].includes(item);
-        return normalizeExecutionScope(rootScope && projectRoot ? `${resolve(projectRoot).replaceAll("\\", "/")}/**` : item);
+        const base = workDirectory ?? projectRoot;
+        if (rootScope && base) return normalizeExecutionScope(`${resolve(base).replaceAll("\\", "/")}/**`);
+        return normalizeExecutionScope(workDirectory && !isAbsolute(item)
+          ? `${workDirectory.replaceAll("\\", "/").replace(/\/$/u, "")}/${item.replace(/^\.[\\/]/u, "")}` : item);
       }))];
     };
     // A sole unit owns the whole request. This schedules work; it does not prove acceptance.
@@ -1094,8 +1116,12 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
         const identity = normalizeCommand(missionValidationCommand(command));
         if (!validation.map(normalizeCommand).includes(identity) || typeof directory !== "string" || !directory.trim() ||
             Object.hasOwn(validationCwd, identity)) throw new Error(`mission-unit-${index + 1}: invalid validation_cwd entry`);
-        validationCwd[identity] = resolve(projectRoot, directory);
+        validationCwd[identity] = resolve(workDirectory ?? projectRoot, directory);
       }
+    }
+    if (workDirectory && workDirectory !== resolve(projectRoot!)) for (const command of validation.map(normalizeCommand)) {
+      validationCwd ??= {};
+      validationCwd[command] ??= workDirectory;
     }
     return { id: `unit-${index + 1}`, title: line("title"), objective: line("objective"), read: paths("read"), write: paths("write"),
       validation,
@@ -1106,14 +1132,15 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
   // milestone, so coalesce them instead of making the model repair a bookkeeping rejection.
   const units: typeof declared = [];
   for (const unit of declared) {
-    const same = units.find(item => item.validation.at(-1) === unit.validation.at(-1) &&
-      JSON.stringify(item.validation_cwd ?? {}) === JSON.stringify(unit.validation_cwd ?? {}));
+    const same = units.find(item => finalCheckKey(item.validation, item.validation_cwd) === finalCheckKey(unit.validation, unit.validation_cwd));
     if (!same) { units.push(unit); continue; }
-    same.objective += `; ${unit.objective}`;
+    same.objective += `; ${unit.title}: ${unit.objective}`;
     same.read = [...new Set([...same.read, ...unit.read])];
     same.write = [...new Set([...same.write, ...unit.write])];
     same.acceptance_indices = [...new Set([...same.acceptance_indices, ...unit.acceptance_indices])];
-    same.validation = [...same.validation, ...unit.validation];
+    // They all run on the same finished candidate, so another unit's identical check proves nothing more.
+    const known = new Set(same.validation);
+    same.validation = [...same.validation.slice(0, -1), ...unit.validation.slice(0, -1).filter(command => !known.has(command)), same.validation.at(-1)!];
   }
   // An omitted R ID is bookkeeping, not a reason to refuse useful work. The last unit carries the
   // remainder, exactly as a sole unit already does; Operator still compares every requirement.
@@ -1131,6 +1158,22 @@ export function missionPlan(mission: OperatorMission, raw: unknown, projectRoot?
       criteria: units.map(unit => ({ criterion_id: unit.id, target: unit.title.slice(0, 512),
         entrypoint: operatorUnitEntrypoint(unit), validation_command: unit.validation.at(-1) })) },
     units }, "execution");
+}
+
+/** Which declared units one execution unit now carries, so the planner is told instead of finding out later. */
+export function mergedMissionUnits(raw: unknown, plan: Pick<OperatorPlan, "units">): { unit_id: string; titles: string[] }[] {
+  if (!Array.isArray(raw) || raw.length === plan.units.length) return [];
+  return plan.units.flatMap(unit => {
+    const owner: unknown = raw[Number(unit.id.slice("unit-".length)) - 1], directory = record(owner) ? owner.work_directory || "" : "";
+    const titles = raw.flatMap((value, index) => {
+      if (!record(value) || typeof value.title !== "string" || !Array.isArray(value.validation) || typeof value.validation.at(-1) !== "string") return [];
+      const own = `unit-${index + 1}` === unit.id;
+      const absorbed = !plan.units.some(item => item.id === `unit-${index + 1}`) &&
+        (value.work_directory || "") === directory && normalizeCommand(missionValidationCommand(value.validation.at(-1))) === normalizeCommand(unit.validation.at(-1)!);
+      return own || absorbed ? [value.title] : [];
+    });
+    return titles.length > 1 ? [{ unit_id: unit.id, titles }] : [];
+  });
 }
 
 /** Compact provenance, not a new acceptance verdict or a substitute for original-request comparison. */
