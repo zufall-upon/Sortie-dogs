@@ -1755,8 +1755,8 @@ END_INTERNAL_TERMINAL_PROOF_FIXTURE
     content: `---
 description: Read-only repository discovery scout for dog-coordinator
 mode: subagent
-steps: 8
 permission:
+  execute: deny
   bash: deny
   webfetch: deny
   task: deny
@@ -1791,6 +1791,10 @@ lines beyond an initial excerpt; no fixed four-path, 120-line or one-read-per-pa
 Stop when the question has a useful source-backed answer or a concrete unresolved fact; do not inventory
 unrelated code, repeat an unchanged search, edit, run shell/validation, access the web or dispatch children.
 Native host permissions remain authoritative; this role adds no path gate or execution authority.
+Before stating that something does not exist, or that a list is complete ("only four", "no exporter"),
+search the whole project_root for its likely names in code, settings and UI text, and state the searched
+terms with the fact. Without that search, put it in risks as unverified. Say so when evidence is test-only
+code. When asked for a list, return the entries found so far with what remains unsearched, never nothing.
 
 When project_root is missing or a path is unreadable, report the exact defect and uncertainty rather than
 guessing another root or claiming facts from unread source. Do not investigate session DBs or arbitrary

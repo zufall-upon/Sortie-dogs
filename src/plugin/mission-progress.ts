@@ -1,8 +1,9 @@
 /** Display-only native Task progress. Never prompts a model or changes execution ownership. */
-import { OperatorMissionRuntime } from "../core/operator-mission.js";
+import { missionTitle, OperatorMissionRuntime } from "../core/operator-mission.js";
 import { OperatorRuntime } from "../core/operator-runtime.js";
 import { V010_RUNTIME_PROFILE } from "../core/runtime-profile.js";
 import { formatWorkQuantity, projectWorkQuantity } from "../core/work-quantity.js";
+import { providerWaitLabel, providerWaits } from "./provider-waits.js";
 import { missionWorkState } from "../core/work-quantity-observations.js";
 
 type Sink = (value: Record<string, unknown>) => Promise<void>;
@@ -29,9 +30,11 @@ export function missionProgressReader(directory: string, root: string, callID: s
     const running = units.find(unit => unit.status === "running");
     const last = mission.progress.at(-1);
     const status = running ? "running" : last?.status ?? mission.phase;
-    const title = running?.unit.title ?? last?.title ?? mission.requirements[0]?.text ?? "Coordinator";
+    const title = running?.unit.title ?? last?.title ?? (mission.requirements[0] ? missionTitle(mission.requirements[0].text) : "Coordinator");
     const work = projectWorkQuantity(missionWorkState(directory, mission, run), mission.phase === "completed", mission.phase === "cancelled");
-    return { description: `🐾 ${formatWorkQuantity(work)} · ${status}: ${title}`, sortie_progress: {
+    const waiting = providerWaits(root);
+    return { description: `🐾 ${formatWorkQuantity(work)} · ${providerWaitLabel(root) ?? status}: ${title}`, sortie_progress: {
+      provider_waits: waiting,
       work_quantity: work,
       mission_id: mission.id, phase: mission.phase, unit: running ? `${run!.runID}/${running.unit.id}` : last?.unit ?? null,
       title, status, child_session_id: running?.childSessionID ?? null,

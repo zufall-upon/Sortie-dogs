@@ -1,9 +1,13 @@
 // Runs whole Missions on the real OpenCode V2 host with a scripted local model: no credentials, no model cost.
-// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart]
+// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|scout] [codemode]
 // delegate: a Worker receives a note while it runs, uses ordinary shell forms and a multiline check.
 // relaunch: our own hook refuses an operation once; the Coordinator then runs it, is checked by review_mission
 //           itself, and an unusable Reviewer choice still leads to an independent Review.
 // restart:  delegate, but the host is killed while the Worker's shell runs and then started again.
+// limit:    delegate, but the Worker's provider refuses it once with a spent quota that resets in a few seconds.
+// scout:    delegate, after the Operator asked a Scout that needs more than eight reads to answer.
+// codemode: the host's `full_codemode` flag, on by default in OpenCode Dev, where models reach read and shell
+//           only through scripts sent to `execute`.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -17,12 +21,16 @@ const text = value => typeof value === 'string' ? value : Array.isArray(value) ?
 const json = value => { try { return JSON.parse(value.slice(value.indexOf('{'), value.lastIndexOf('}') + 1)); } catch { return undefined; } };
 
 const REMOVE = 'rm -r -- fixture-output';
-const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'] };
+const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], scout: [] };
+const SCOUT_READS = 12;
 
 /** Each role answers from what it has already done in this conversation, like a very predictable model. */
 export function script(role, messages, scenario = 'delegate', project = '') {
   const relaunch = scenario === 'relaunch', execution = { commands: [REMOVE], directory: project };
-  const calls = messages.flatMap(message => message.tool_calls ?? []).map(call => ({ id: call.id, name: call.function.name, args: json(call.function.arguments) ?? {} }));
+  const calls = messages.flatMap(message => message.tool_calls ?? []).map(call => {
+    const args = json(call.function.arguments) ?? {}, inner = call.function.name === 'execute' && /^return await tools\.(\w+)\((.*)\)$/su.exec(args.code);
+    return inner ? { id: call.id, name: inner[1], args: JSON.parse(inner[2]) } : { id: call.id, name: call.function.name, args };
+  });
   const result = id => text(messages.find(message => message.role === 'tool' && message.tool_call_id === id)?.content);
   const last = name => calls.filter(call => call.name === name).at(-1), did = name => calls.some(call => call.name === name);
   const seen = value => messages.some(message => text(message.content).includes(value));
@@ -34,11 +42,18 @@ export function script(role, messages, scenario = 'delegate', project = '') {
   if (role === 'operator') {
     if (!did('sortie_v010_start_mission')) return { name: 'sortie_v010_start_mission', args: { requirements: ['Write the requested fact into out/result.txt'], preferred_executor: 'coordinator',
       ...(relaunch ? { kind: 'operation', execution } : {}) } };
-    if (!tasks.length) return send(json(result(last('sortie_v010_start_mission').id)).task);
-    if (!seen('state="completed"')) return 'Waiting for the Coordinator.';
+    const scouted = scenario !== 'scout' || tasks.some(task => task.args.agent === 'dog-scout-v010');
+    if (!scouted) return { name: 'subagent', args: { agent: 'dog-scout-v010', description: 'Find the check', model: 'mock/scout',
+      prompt: `missing_evidence_code: validation\nproject_root: ${project}\nWhich file checks the result?` } };
+    if (scenario === 'scout' && tasks.length === 1 && !seen('SCOUT_ANSWER')) return 'Waiting for the Scout.';
+    const own = tasks.filter(task => task.args.agent !== 'dog-scout-v010');
+    if (!own.length) return send(json(result(last('sortie_v010_start_mission').id)).task);
+    if (ended() < (scenario === 'scout' && seen('state="completed"') && messages.some(message => text(message.content).includes('SCOUT_ANSWER') && text(message.content).includes('state="completed"')) ? 2 : 1)) return 'Waiting for the Coordinator.';
     if (!did('sortie_v010_complete_mission')) return { name: 'sortie_v010_complete_mission', args: {} };
     return 'Finished.';
   }
+  if (role === 'scout') return calls.length < SCOUT_READS ? { name: calls.length % 2 ? 'grep' : 'read', args: calls.length % 2 ? { pattern: 'result', path: project } : { path: `${project}/check.mjs` } }
+    : 'SCOUT_ANSWER {"missing_evidence_code":"validation","facts":["check.mjs checks the result"],"evidence_paths":["check.mjs:2"],"risks":[]}';
   if (role === 'reviewer') return 'PASS\nThe requested directory is gone and the recorded fact matches the check.';
   if (role === 'coordinator' && relaunch) {
     const plans = calls.filter(call => call.name === 'sortie_v010_plan_units'), shells = calls.filter(call => call.name === 'shell');
@@ -85,12 +100,22 @@ function startModel(scenario, project) {
   const server = createServer(async (request, response) => {
     let body = ''; for await (const chunk of request) body += chunk;
     const input = body ? JSON.parse(body) : {}, role = String(input.model);
+    if (scenario === 'limit' && role === 'worker' && requests.filter(item => item.role === 'worker').length === 2 && !requests.limited) {
+      requests.limited = Date.now();
+      response.writeHead(429, { 'content-type': 'application/json', 'retry-after': '40' });
+      response.end(JSON.stringify({ error: { message: 'Usage limit reached for this plan.', type: 'insufficient_quota', code: 'insufficient_quota' } }));
+      return;
+    }
     let answer = 'Title';
     if (input.tools?.length) { try { answer = script(role, input.messages, scenario, project); } catch (error) { answer = `SCRIPT_ERROR ${error.message}`; } }
     // Registered schemas ask for every key; like real models, omit an optional one with an empty string.
     const required = answer.name && input.tools.find(tool => tool.function?.name === answer.name)?.function.parameters?.required;
     if (required && answer.name?.startsWith('sortie_')) answer.args = { ...Object.fromEntries(required.map(key => [key, ''])), ...answer.args };
-    requests.push({ role, messages: input.messages?.length, answer });
+    // The script asks for direct tools; with full Code Mode the host offers the same ones only inside `execute`.
+    if (answer.name && !input.tools.some(tool => tool.function?.name === answer.name) && input.tools.some(tool => tool.function?.name === 'execute')) {
+      answer = { name: 'execute', args: { code: `return await tools.${answer.name}(${JSON.stringify(answer.args)})` } };
+    }
+    requests.push({ role, at: Date.now(), tools: input.tools?.map(tool => tool.function?.name), messages: input.messages?.length, answer });
     const delta = typeof answer === 'string' ? { role: 'assistant', content: answer }
       : { role: 'assistant', tool_calls: [{ index: 0, id: `call_${requests.length}`, type: 'function', function: { name: answer.name, arguments: JSON.stringify(answer.args) } }] };
     const event = value => response.write(`data: ${typeof value === 'string' ? value : JSON.stringify({ id: `r${requests.length}`, object: 'chat.completion.chunk', created: 1, model: role, ...value })}\n\n`);
@@ -102,10 +127,10 @@ function startModel(scenario, project) {
   return new Promise(ready => server.listen(0, '127.0.0.1', () => ready({ server, requests, url: `http://127.0.0.1:${server.address().port}/v1` })));
 }
 
-export async function probe(tgz, directory, scenario = 'delegate') {
+export async function probe(tgz, directory, scenario = 'delegate', codemode = false) {
   const fixture = await installedFixture(resolve(tgz), resolve(directory), 'v017', { nested: false });
-  const { project, env } = fixture, model = await startModel(scenario, fixture.project);
-  const models = Object.fromEntries(['operator', 'coordinator', 'worker', 'reviewer'].map(id => [id, { modelID: id, name: id,
+  const { project } = fixture, env = { ...fixture.env, OPENCODE_FLAGS: codemode ? 'full_codemode' : '-full_codemode' }, model = await startModel(scenario, fixture.project);
+  const models = Object.fromEntries(['operator', 'coordinator', 'worker', 'reviewer', 'scout'].map(id => [id, { modelID: id, name: id,
     capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: 200000, output: 4096 } }]));
   await writeFile(env.OPENCODE_CONFIG, JSON.stringify({ providers: { mock: { name: 'Scripted', package: '@opencode/ai/providers/openai-compatible',
     settings: { baseURL: model.url, apiKey: 'none' }, models } }, permission: 'allow' }, null, 2));
@@ -136,7 +161,7 @@ export async function probe(tgz, directory, scenario = 'delegate') {
     const code = await prompted;
     const root = () => read("select id from session_v2 where parent_id is null and agent = 'dog-operator' order by time_created desc limit 1")[0]?.id;
     const state = async area => JSON.parse(await readFile(join(project, fixture.runtime.stateDirectory, area, `${createHash('sha256').update(root()).digest('hex')}.json`), 'utf8'));
-    const deadline = Date.now() + 90_000;
+    const deadline = Date.now() + (scenario === 'limit' ? 180_000 : 90_000);
     let mission;
     while (Date.now() < deadline) {
       mission = await state('missions').catch(() => undefined);
@@ -151,20 +176,29 @@ export async function probe(tgz, directory, scenario = 'delegate') {
     const tools = parts.map(part => ({ session: part.session, name: part.name, status: part.state?.status,
       error: part.state?.error?.message, output: text(part.state?.content).slice(0, 700) }));
     const notes = read("select session_id, data from session_message where type = 'synthetic'").map(row => ({ session: row.session_id, ...JSON.parse(row.data) }));
-    const result = { scenario, host: fixture.cliVersion, package: fixture.pkg.version, code, phase: mission?.phase, attempts: mission?.attempts?.map(item => [item.kind, item.status]),
+    const result = { scenario, codemode, host: fixture.cliVersion, package: fixture.pkg.version, code, phase: mission?.phase, attempts: mission?.attempts?.map(item => [item.kind, item.status]),
       review: mission?.review && [mission.review.mode, mission.review.verdict], removed: await access(join(project, 'fixture-output')).then(() => false, () => true),
       file: await readFile(join(project, 'out/result.txt'), 'utf8').catch(() => null), tools, notes: notes.map(item => ({ session: item.session, source: item.metadata?.source, state: item.metadata?.state })),
-      requests: model.requests, stderr: stderr.slice(-2000), project };
+      limited_at: model.requests.limited, requests: model.requests, stderr: stderr.slice(-2000), project };
     await writeFile(join(fixture.run, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   } finally { await server.stop(); model.server.close(); }
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.argv[1])}`).href) {
-  const result = await probe(process.argv[2], process.argv[3], process.argv[4]);
+  const result = await probe(process.argv[2], process.argv[3], process.argv[4], process.argv[5] === 'codemode');
   console.log(JSON.stringify({ ...result, requests: result.requests.length, tools: result.tools.map(item => `${item.name}:${item.status}${item.error ? ` ${item.error}` : ''}`) }, null, 2));
   assert.equal(result.phase, 'completed', 'the Mission did not finish');
   assert.equal(result.file, `${NOTE}\n`, 'the fact was not written');
   assert.equal(result.removed, result.scenario === 'relaunch', 'only the relaunch scenario removes the directory');
-  assert.deepEqual(result.tools.filter(item => item.status === 'error').map(item => item.name), EXPECTED_REFUSALS[result.scenario], 'an unexpected tool call was refused or failed');
+  if (result.scenario === 'limit') assert.ok(result.requests.some(item => item.role === 'worker' && item.at > result.limited_at + 40_000), 'the Worker did not resume after the reset');
+  if (result.scenario === 'scout') {
+    const asked = result.requests.filter(item => item.role === 'scout');
+    assert.ok(asked.length > SCOUT_READS && String(asked.at(-1).answer).startsWith('SCOUT_ANSWER'), 'the Scout was stopped before it answered');
+    assert.ok(['glob', 'grep', 'read'].every(name => asked[0].tools.includes(name)) && !asked[0].tools.includes('execute'), 'the Scout did not get its own search tools');
+  }
+  // A script reports a refused call in its own completed result.
+  const refused = result.tools.filter(item => item.status === 'error' || item.name === 'execute' && /^Error: Write denied/u.test(item.output)).map(item => item.name === 'execute' ? 'shell' : item.name);
+  // A script cut off by the restart is resumed or reported by the host, not refused.
+  assert.deepEqual(refused, result.scenario === 'restart' && result.codemode ? [] : EXPECTED_REFUSALS[result.scenario], 'an unexpected tool call was refused or failed');
 }

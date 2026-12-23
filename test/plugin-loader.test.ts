@@ -567,7 +567,9 @@ test("packed package exposes plugin and versioned runtime assets", async () => {
     assert.match(coordinator.content, /must already be ignored by Git/);
     assert.match(coordinator.content, /Every scope entry must already be a lowercase/);
 
-    assert.match(scout.content, /^---\r?\n[\s\S]*\nsteps:\s*8\r?\n/);
+    assert.doesNotMatch(scout.content, /^steps:/mu, "a step cap ends an investigation before it can answer");
+    // Full Code Mode hides glob and grep unless the role has no `execute`; everything else stays the user's own setting.
+    assert.match(scout.content, /^permission:\r?\n  execute: deny$/mu);
     assert.match(coordinator.content, /RETAINED_STATE_SHADOW_FIXTURE/);
     assert.match(coordinator.content, /optional ext\["sortie-dogs\/retained-state"\] sibling of sortie-dogs\/write-gate/);
     assert.match(coordinator.content, /warnings are advisory and never block/);
