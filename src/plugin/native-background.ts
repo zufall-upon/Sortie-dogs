@@ -47,6 +47,10 @@ export function compactDispatches(dispatches: readonly NativeBackgroundDispatch[
   });
 }
 
+/** A host that shuts down keeps its running sessions and continues them after the restart; their work has not ended. */
+export const continuesAfterRestart = (event: ObjectValue): boolean =>
+  event.type === "session.execution.interrupted" && object(event.data) && event.data.reason === "shutdown";
+
 /** Project the captured Coordinator result, not today's potentially different run or evidence. */
 function modelResult(dispatch: NativeBackgroundDispatch, result: string): string {
   if (!object(dispatch.owner) || !object(dispatch.owner.profile) || dispatch.owner.profile.mission !== true) return result;
@@ -288,14 +292,17 @@ export class NativeBackgroundLifecycle {
         (item.finish === "stop" || item.error !== undefined));
       // When logs exist, the delivered native prompt/execution event is authoritative. Old idle
       // text from a reused Reviewer cannot stand in for a correction or self-recheck terminal.
-      if (!dispatch.terminal && last && !this.context.session.log) dispatch.terminal = last.error === undefined ? "succeeded" : "failed";
+      // A step cut off by a restart is recorded as aborted before the host continues it; only a real end adds an idle record.
+      const cutOff = last && object(last.error) && last.error.type === "aborted" && !fresh.slice(fresh.indexOf(last)).some(item => item.type === "idle");
+      if (!dispatch.terminal && last && !cutOff && !this.context.session.log) dispatch.terminal = last.error === undefined ? "succeeded" : "failed";
       if (!dispatch.terminal && dispatch.child && this.context.session.log) {
         let delivered = false;
         for await (const event of this.context.session.log({ sessionID: dispatch.child, follow: false })) {
           const data = object(event.data) ? event.data : {};
           if (event.type === "session.inbox.delivered" && data.inboxID === dispatch.promptID) delivered = true;
           if ((dispatch.promptID ? delivered : typeof event.created === "number" && event.created >= dispatch.admittedAt) &&
-              ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(event.type))) {
+              ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(event.type)) &&
+              !continuesAfterRestart(event)) {
             dispatch.terminal = String(event.type).slice("session.execution.".length) as NativeBackgroundDispatch["terminal"];
             break;
           }
@@ -363,7 +370,7 @@ export class NativeBackgroundLifecycle {
   }
   async event(event: ObjectValue): Promise<void> {
     const data = object(event.data) ? event.data : {};
-    if (typeof data.sessionID !== "string") return;
+    if (typeof data.sessionID !== "string" || continuesAfterRestart(event)) return;
     const info = await this.context.session.get({ sessionID: data.sessionID });
     const parent = object(info) && typeof info.parentID === "string" ? info.parentID : data.sessionID;
     await this.serial(parent, async () => {

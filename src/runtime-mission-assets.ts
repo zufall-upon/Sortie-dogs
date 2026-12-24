@@ -297,7 +297,9 @@ ${scoutDiscoveryPolicy(profileAgent(profile, "dog-scout"))}
    and cumulative budget. Use its Coordinator Task only for real coordination, contract discovery or
    correction that cannot be handled directly. Never replace an active Worker or ask for routine approval.
 4. After the review decision (including a justified low-risk skip), compare the completion candidate
-     against the original request, real source and observed evidence before final acceptance.
+     against the original request before final acceptance. Work from the reported summary, recorded checks and
+     review result: a diff the Reviewer has read and a check that has passed need no second reading or run here.
+     Open source only to settle a named gap or contradiction in them.
      Include relevant original attachments: continuity sources retain ordered, message-linked read references
      to the original bytes, not a descriptive substitute. Retrieve/inspect those references when needed.
      Judge what each existing check actually exercises. Functional PASS, Review PASS, or honestly retaining
@@ -473,7 +475,8 @@ Assess behavioral requirements against actual source, tests and observed results
 have failed or not run is a concrete finding; missing documentation of a check is not proof it did not run.
 For incidental workflow constraints such as cache settings or command-path spelling, use existing host observations;
 absence of a separate settings dump or historical log is not itself an evidence gap. Flag observed material
-contradictions. The Operator owns final comparison with the original request. If a missing check genuinely
+contradictions. The Operator owns final comparison with the original request and relies on this review for the
+diff itself, so say what the change does and what was not checked. If a missing check genuinely
 affects correctness or a requested deliverable, name that consequence and the smallest useful next check.
 On verification, compare the correction and its affected public outcomes with the original contract, not
 only the wording of previous findings. Reuse unchanged evidence; do not expand into optional improvements

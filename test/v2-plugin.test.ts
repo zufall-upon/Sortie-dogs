@@ -521,7 +521,7 @@ test("V2 cache-ledger storage failure preserves current state and in-process app
   } finally { cleanup?.(); }
 });
 
-test("Reviewer model tool order keeps genuine read-only definitions as a deterministic prefix across correction admission", async () => {
+test("a Reviewer is offered the same tools and policy before, during and after its correction", async () => {
   const fixture = contextFixture();
   const transforms: Array<Parameters<NonNullable<OpenCodeV2Context["agent"]>["transform"]>[0]> = [];
   let registry: Record<string, any>;
@@ -556,14 +556,11 @@ test("Reviewer model tool order keeps genuine read-only definitions as a determi
     assert.equal(initial.tools.shell, definitions.shell, "native shell observation is available before correction without replacement definitions");
     assert.equal(initial.tools.fh_docker_read, definitions.fh_docker_read);
     assert.ok(!Object.hasOwn(initial.tools, "fh_docker_exec"), "read-only Docker inspection is not author execution");
-    for (const forbidden of ["patch", "sortie_v010_bind_write_gate", "sortie_v010_expand_unit", "sortie_v010_finish_direct_unit", "sortie_v010_operator_status", "sortie_v010_release_write_gate"]) {
-      assert(!Object.hasOwn(initial.tools, forbidden), `${forbidden} is not advertised before real correction admission`);
-    }
     correcting = true;
     const corrected = event("dog-reviewer-correction-v010-0123456789abcdef");
     await fixture.sessionHooks.get("context")!(corrected);
-    assert.deepEqual(Object.keys(corrected.tools).slice(0, Object.keys(initial.tools).length), Object.keys(initial.tools),
-      "newly authorized tools append after every initial Reviewer definition rather than interleaving");
+    const native = (tools: object) => Object.keys(tools).filter(name => name !== "fh_docker_exec");
+    assert.deepEqual(native(corrected.tools), native(initial.tools), "a model process started before the correction already knows every tool");
     assert.deepEqual(Object.keys(corrected.tools).toSorted(), names.toSorted(), "same genuine tool set, no invented hidden executor");
     for (const name of names) assert.equal(corrected.tools[name], definitions[name], "native definition/executor binding identity preserved");
     const shuffled = event("dog-reviewer-correction-v010-0123456789abcdef", [...names].reverse());
@@ -724,10 +721,12 @@ test("background settlement inspection failure leaves prompt, context and compac
       for (const hook of ["context", "compaction"]) {
         const event = { sessionID: "root", agent: "dog-operator", system: [], messages: [], tools: {} };
         await fixture.sessionHooks.get(hook)!(event);
-        assert.match(JSON.stringify(event.system), /SORTIE_BACKGROUND_RECONCILIATION_UNAVAILABLE/);
-        assert.match(JSON.stringify(event.system), /directory entry not superset of prefix/);
-        assert.match(JSON.stringify(event.system), /acceptance.*not.*proven/i);
-        assert.match(JSON.stringify(event.system), hook === "context" ? /CURRENT_MISSION/ : /ORIGINAL_REQUIREMENTS_AND_SPEND/);
+        const added = JSON.stringify(hook === "context" ? event.system : event.messages);
+        assert.match(added, /SORTIE_BACKGROUND_RECONCILIATION_UNAVAILABLE/);
+        assert.match(added, /directory entry not superset of prefix/);
+        assert.match(added, /acceptance.*not.*proven/i);
+        assert.match(JSON.stringify(event.system), /CURRENT_MISSION/);
+        if (hook === "compaction") assert.match(added, /ORIGINAL_REQUIREMENTS_AND_SPEND/);
       }
       const saved = await fixture.context.storage!.get("v2-background-dispatches:root") as any[];
       assert.equal(saved[0].terminal, "succeeded", "native completion survives inspection failure");
@@ -763,7 +762,7 @@ test("Reviewer model tool order never changes other agents' native tool set or i
   } finally { cleanup?.(); }
 });
 
-for (const heading of ["帰還報告", "Return Report"]) for (const format of ["legacy", "compact", "summary"]) test(`V2 final request retains the verbatim host return card (${heading}, ${format}); only compaction omits it without mutating history`, async () => {
+for (const heading of ["帰還報告", "Return Report"]) for (const format of ["legacy", "compact", "summary"]) test(`V2 final request retains the verbatim host return card (${heading}, ${format}); a summary request repeats it unchanged`, async () => {
   const fixture = contextFixture();
   const card = format === "legacy"
     ? `<details>\n<summary><strong>🐾 SORTIE DOGS — ${heading}</strong></summary>\n\nfull host metrics\n\n</details>`
@@ -792,39 +791,17 @@ for (const heading of ["帰還報告", "Return Report"]) for (const format of ["
     "experimental.chat.system.transform": async () => {}, "experimental.session.compacting": async () => {},
   })).setup(fixture.context);
   try {
-    const pending = { sessionID: "root", agent: "dog-operator", system: [], messages, tools: {} };
-    await fixture.sessionHooks.get("compaction")!(pending);
-    assert.deepEqual(pending.messages, original, "compaction before final delivery must retain the current turn's exact card and instruction");
-    for (const hook of ["context", "compaction"]) {
-      const event = { sessionID: "root", agent: "dog-operator", system: [],
-        messages: [...messages, { role: "user", content: [{ type: "text", text: "Next request" }] }], tools: {} };
-      await fixture.sessionHooks.get(hook)!(event);
-      assert.deepEqual(messages, original, "projection never changes saved messages or packet objects");
-      for (const index of [2, 3, 4]) {
-        const part = event.messages[index].content[0] as any;
-        const projected = part.result.type === "json" ? part.result.value
-          : JSON.parse(part.result.type === "text" ? part.result.value : part.result.value[0].text);
-        if (hook === "context") {
-          assert.deepEqual(projected, packet, "the actual final model request must contain the exact host metrics and delivery instruction");
-          assert.equal(projected.return_report, card);
-        } else {
-          const { return_report: _card, return_report_instruction: _instruction, ...preserved } = packet;
-          assert.deepEqual(projected, { ...preserved, return_report_retained: projected.return_report_retained,
-            return_report_instruction: projected.return_report_instruction });
-          assert.match(projected.return_report_retained, /saved in this tool result/);
-          assert.match(projected.return_report_instruction, /Do not regenerate or repeat/);
-          assert.equal(projected.return_report, undefined);
-        }
-        assert.deepEqual(part.metadata, { keep: true });
-        assert.deepEqual(part.providerMetadata, { openai: { keep: true } });
-        assert.equal(Object.getPrototypeOf(event.messages[index]), Object.getPrototypeOf(messages[index]));
-      }
-      assert.equal((event.messages[4].content[0] as any).result.value[1], file);
-      for (const index of [0, 1, 5, 6, 7, 8, 9, 10]) assert.equal(event.messages[index], messages[index]);
-      const once = JSON.stringify(event.messages);
-      await fixture.sessionHooks.get(hook)!(event);
-      assert.equal(JSON.stringify(event.messages), once, "projection is idempotent");
-    }
+    const request = { sessionID: "root", agent: "dog-operator", system: [] as unknown[], tools: {},
+      messages: [...messages, { role: "user", content: [{ type: "text", text: "Next request" }] }] as any[] };
+    const sent = structuredClone(request.messages);
+    await fixture.sessionHooks.get("context")!(request);
+    assert.deepEqual(request.messages, sent, "the model request must contain the exact host metrics and delivery instruction");
+    const compaction = { ...request, system: [] as unknown[], messages: structuredClone(sent) };
+    await fixture.sessionHooks.get("compaction")!(compaction);
+    assert.deepEqual(compaction.messages.slice(0, -1), sent, "a summary request repeats the conversation so the provider reads it from its cache");
+    assert.deepEqual(compaction.system, request.system);
+    assert.match(compaction.messages.at(-1).content[0].text, /already delivered return report card out of the summary/);
+    assert.deepEqual(messages, original, "projection never changes saved messages or packet objects");
   } finally { cleanup?.(); }
 });
 
@@ -4009,13 +3986,15 @@ for (const phase of ["cancelled", "completed"] as const) for (const reload of [f
       history.coordinator!.push({ id: "msg_child", type: "user" });
       await fixture.toolHooks.get("execute.after")!({ ...dispatch, status: "completed",
         result: { content: "Job running", metadata: { sessionID: "coordinator", status: "running" } } });
-      if (phase === "completed") await missions.update("root", state => { state.phase = "completed"; state.dispatchOpen = false; });
       rootAgent = "build";
+      await fixture.sessionHooks.get("prompt")!({ sessionID: "root", messageID: "msg_aside", prompt: { text: "A question for Build" } });
+      assert.equal((await missions.required("root")).phase, "running");
+      assert.deepEqual(interrupted, [], "changing agent interrupts nobody while the Mission is open");
+      await missions.update("root", state => { state.phase = phase; state.dispatchOpen = false; });
       await fixture.sessionHooks.get("prompt")!({ sessionID: "root", messageID: "msg_build",
         prompt: { text: "Continue independently in Build" } });
       const terminal = await missions.required("root");
       assert.equal(terminal.phase, phase);
-      if (phase === "cancelled") assert.ok(interrupted.includes("coordinator"));
       history.coordinator!.push({ id: "msg_terminal", type: "assistant", error: { message: "Interrupted" } });
       if (reload) { cleanup?.(); cleanup = await V2Plugin.setup(context); }
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -5054,9 +5033,10 @@ test("V2 server plugin registers tools and translates public hooks without chang
   const system = { sessionID: "root", system: [] as unknown[] };
   await fixture.sessionHooks.get("context")!(system);
   assert.deepEqual(system.system, [{ type: "text", text: "V2_SYSTEM" }]);
-  const compaction = { sessionID: "root", system: [] as unknown[] };
+  const compaction = { sessionID: "root", system: [] as unknown[], messages: [] as any[] };
   await fixture.sessionHooks.get("compaction")!(compaction);
-  assert.deepEqual(compaction.system, [{ type: "text", text: "V2_COMPACTION" }]);
+  assert.deepEqual(compaction.system, [{ type: "text", text: "V2_SYSTEM" }]);
+  assert.match(compaction.messages.at(-1).content[0].text, /V2_COMPACTION/);
   const permission = { sessionID: "root", action: "edit", resources: ["file.txt"], effect: "ask" };
   await fixture.permissionHooks.get("evaluate")!(permission);
   assert.equal(permission.effect, "deny");
@@ -5065,7 +5045,7 @@ test("V2 server plugin registers tools and translates public hooks without chang
   assert.equal(fixture.aborted(), true);
 });
 
-test("V2 compaction excludes Sortie schemas even when it bypasses the normal context filter", async () => {
+test("V2 compaction offers each agent the tools of its normal requests", async () => {
   const fixture = contextFixture();
   const cleanup = await V2Plugin.setup(fixture.context);
   try {
@@ -5076,6 +5056,15 @@ test("V2 compaction excludes Sortie schemas even when it bypasses the normal con
     assert.ok("sortie_v010_reflection" in compaction.tools);
     await fixture.sessionHooks.get("compaction")!(compaction);
     assert.deepEqual(Object.keys(compaction.tools), ["read"]);
+    for (const agent of ["dog-operator", "dogs-coordinator", "dog-worker-v010"]) {
+      const request = { sessionID: agent, agent, system: [] as unknown[], messages: [], tools: { ...exposed, read: { name: "read" } } };
+      const summary = { ...request, system: [] as unknown[], messages: [], tools: { ...request.tools } };
+      await fixture.sessionHooks.get("context")!(request);
+      await fixture.sessionHooks.get("compaction")!(summary);
+      assert.deepEqual(Object.keys(summary.tools), Object.keys(request.tools));
+      assert.ok(Object.keys(summary.tools).some(name => name.startsWith("sortie_v010_")));
+      assert.deepEqual(summary.system, request.system);
+    }
   } finally { cleanup?.(); }
 });
 

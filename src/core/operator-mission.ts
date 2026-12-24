@@ -1024,6 +1024,11 @@ export class OperatorMissionRuntime {
   }
   async claim(root: string, child: string, prompt: string): Promise<string> {
     const state = await this.update(root, state => {
+      // A message or a scheduled prompt can reach the retained Coordinator after its Task returned. It continues the same Mission.
+      if (state.coordinator === child && !state.dispatchOpen && !["cancelled", "completed"].includes(state.phase)) {
+        state.phase = "running"; state.submission = null;
+        return;
+      }
       if (state.phase !== "running" || !state.dispatchOpen || !state.callID ||
           (state.coordinator !== null ? state.coordinator !== child :
             prompt !== this.task(state).prompt || !!state.authorContinuation &&

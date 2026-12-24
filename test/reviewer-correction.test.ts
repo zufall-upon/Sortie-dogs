@@ -993,8 +993,8 @@ for (const mode of ["foreground", "background-restart", "failure", "self-review"
        assert.equal(finalDispatch.input.sessionID, "author", "explicit self-recheck continues the SAME native child");
        const readonlyContext = { sessionID: "author", agent: f.agents.author!.agent, system: [], tools: { read: {}, grep: {}, patch: {}, shell: {} } };
        await f.context(readonlyContext);
-       assert.deepEqual(Object.keys(readonlyContext.tools).sort(), ["grep", "read", "shell"]);
-       assert.match(JSON.stringify(readonlyContext.system), /Native tools actually available in this request: grep, read/);
+       assert.deepEqual(Object.keys(readonlyContext.tools).sort(), ["grep", "patch", "read", "shell"], "the list never changes; the writer guard refuses the edit");
+       assert.match(JSON.stringify(readonlyContext.system), /Native tools actually available in this request: grep, patch, read, shell.*refused until sortie_v010_repair_review/);
        assert.match(finalDispatch.input.prompt, /review_phase: verification/);
        assert.match(finalDispatch.input.prompt, /review_mode: self-recheck/);
        assert(finalDispatch.input.prompt.includes(previous.original), "verbatim original text is directly supplied");

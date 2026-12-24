@@ -9826,7 +9826,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
       abortCoordinatorTasks(sessionID);
     },
     settleRejectedDispatch: settleRejectedGoalDispatch,
-    stopAutomaticRecovery: sessionID => continuation.stopAutomaticRecovery(sessionID),
+    stopAutomaticRecovery: (sessionID, abortSession = true) => continuation.stopAutomaticRecovery(sessionID, abortSession, !abortSession),
     stopRoot: async sessionID => {
       await continuation.stopAutomaticRecovery(sessionID);
       abortCoordinatorTasks(sessionID);

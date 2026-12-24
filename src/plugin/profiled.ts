@@ -379,10 +379,17 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       if (terminal && record(terminal.state)) await settleNativeFabricCheck(root, call.actor, call.callID,
         terminal.state.input as Record<string, unknown>, terminal.state);
     }
+    async function openMission(id: string): Promise<OperatorMission | undefined> {
+      const mission = await missions.read(id);
+      return mission && !["completed", "cancelled"].includes(mission.phase) ? mission : undefined;
+    }
     async function rootFor(id: string, depth = 0): Promise<string | undefined> {
       if (depth > 3 || retired.has(id)) return undefined;
       const who = await identity(id);
       if (who.role === "dog-coordinator" && who.parent === undefined) return id;
+      // The user may answer one message with another agent. The team keeps its open Mission meanwhile; that agent
+      // itself stays outside Sortie, which only a descendant's lookup (depth > 0) can see.
+      if (!who.role && who.parent === undefined && depth > 0 && await openMission(id)) return id;
       if (!who.role || !who.parent) return undefined;
       const parentRoot = await rootFor(who.parent, depth + 1);
       if (!parentRoot) return undefined;
@@ -5379,7 +5386,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         }
         const coldCorrectionRoot = previous === undefined && role !== "dog-coordinator" &&
           (await missions.read(chat.sessionID))?.corrections?.some(item => ["prepared", "running"].includes(item.status));
-        if ((previous === "dog-coordinator" || coldCorrectionRoot) && role !== "dog-coordinator") await stop(chat.sessionID, "agent-changed");
+        if ((previous === "dog-coordinator" || coldCorrectionRoot) && role !== "dog-coordinator") {
+          // Choosing another agent for a message is not a cancellation: work and records wait for the Operator's return.
+          if (!role && await openMission(chat.sessionID)) {
+            await control?.stopAutomaticRecovery(chat.sessionID, false);
+            return;
+          }
+          await stop(chat.sessionID, "agent-changed");
+        }
         if (!role && previous === undefined) return;
         if (role === "dog-coordinator") {
           const realTurn = !output.parts.some(part => record(part) && part.synthetic === true) &&
@@ -5413,10 +5427,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           const textPart = textParts[0]!;
           if (typeof textPart.text !== "string") throw new Error("operator-child-task-prompt-invalid");
           const who = await identity(chat.sessionID);
-          const root = who.parent === undefined ? undefined : await rootFor(who.parent);
-          if (!root || root !== who.parent) throw new Error("operator-grant-invalid");
+          const root = who.parent === undefined ? undefined : await rootFor(who.parent, 1);
+          if (!root || root !== who.parent) throw new Error("operator-grant-invalid: this conversation has no open Mission. " +
+            `Select ${profileAgent(profile, "dog-coordinator")} in the parent conversation to start or continue one.`);
           const prompt = textPart.text;
           const mission = await missions.read(root);
+          if (mission?.coordinator === chat.sessionID && !await openMission(root)) throw new Error(
+            `operator-grant-invalid: this Coordinator's Mission is ${mission.phase}, so the message was not delivered. ` +
+            `As ${profileAgent(profile, "dog-coordinator")}, register the new work with ${profile.toolPrefix}start_mission intent=replace.`);
           const proposal = await proposals.read(root);
           if (mission && !["completed", "cancelled"].includes(mission.phase)) {
             textPart.text = await missions.claim(root, chat.sessionID, prompt);
@@ -6409,8 +6427,14 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         }
         if (!root) {
           const who = await identity(request.sessionID);
-          if (who.parent === undefined && who.role === undefined &&
-              (await missions.read(request.sessionID))?.phase === "cancelled") {
+          const kept = who.parent === undefined && who.role === undefined ? await missions.read(request.sessionID) : undefined;
+          if (kept && !["completed", "cancelled"].includes(kept.phase)) {
+            const operator = profileAgent(profile, "dog-coordinator");
+            (output.system ??= []).push(`SORTIE_MISSION_OPEN: The user selected a non-Sortie agent, so ${profile.toolPrefix} tools are not offered in this turn. ` +
+              `Mission ${kept.id} stays open and its team keeps working; nothing was cancelled. Handle the user's request with your own tools. ` +
+              (kept.coordinator ? `To add work to the Mission, message its Coordinator with the native subagent tool (agent ${profileAgent(profile, "dog-operator")}, sessionID ${kept.coordinator}). ` : "") +
+              `Mission status, budget and acceptance need ${operator}: the user selects it for the next message. Say so when it matters.`);
+          } else if (kept?.phase === "cancelled") {
             // OpenCode retains the same conversation when the user switches agents. A prior
             // INTERRUPTED report describes only its Sortie run; it cannot revoke Build's
             // native tools or turn a new independent request into a cancelled mission.

@@ -57,6 +57,10 @@ export function modelLiveState(system: readonly string[], messages?: readonly un
   if (withdrawn.length) changed.push(`SORTIE_LIVE_STATE_WITHDRAWN\n${JSON.stringify(withdrawn)}`);
   const history: ModelLiveStateHistory = { version: 1, native: hashes, blocks,
     updates: [...prior.updates, ...(changed.length ? [{ after: native.length, text: changed }] : [])] };
+  return { system: stable, messages: insertUpdates(native, history), history };
+}
+
+function insertUpdates(native: readonly unknown[], history: ModelLiveStateHistory): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
   for (let index = 0; index <= native.length; index++) {
@@ -69,5 +73,10 @@ export function modelLiveState(system: readonly string[], messages?: readonly un
     }
     if (index < native.length) output.push(native[index]);
   }
-  return { system: stable, messages: output, history };
+  return output;
+}
+
+/** The last request's messages again, with nothing newer added, so a compaction shares its cached prefix. */
+export function replayLiveState(messages: readonly unknown[], saved: unknown): unknown[] {
+  return retained(saved) ? insertUpdates(messages, saved) : [...messages];
 }

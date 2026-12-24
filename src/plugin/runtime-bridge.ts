@@ -222,7 +222,7 @@ export interface RuntimeBridge {
       receipt?: GoalTerminalReceipt;
       completion?: import("./goal-completion.js").CompletionReadiness;
     }>;
-    stopAutomaticRecovery(rootSessionID: string): Promise<void>;
+    stopAutomaticRecovery(rootSessionID: string, abortSession?: boolean): Promise<void>;
     stopRoot(rootSessionID: string): Promise<void>;
   }): void;
 }

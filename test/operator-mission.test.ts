@@ -1113,9 +1113,10 @@ test("compaction model views retain captured mission evidence references without
   } as never;
   const cleanup = await createSortieDogsV2Plugin(SortieDogsV010Plugin).setup(v2);
   try {
-    const event = { sessionID: "root", agent: "dog-operator", messages: [], system: [] as any[], tools: {} };
+    const event = { sessionID: "root", agent: "dog-operator", messages: [] as any[], system: [] as any[], tools: {} };
     await v2Hooks.get("compaction")!(event);
-    const text = event.system.find(item => item.text.startsWith("Durable registered operator checkpoint: "))?.text as string;
+    const text = event.messages.at(-1).content[0].text as string;
+    assert.match(text, /Durable registered operator checkpoint: /);
     assert.ok(text && text.length < JSON.stringify(raw).length / 10, "the public V2 compaction hook receives the compact checkpoint");
     assert.match(text, /proof-1/);
     assert.doesNotMatch(text, /generated\/protected\/0\//);
@@ -1548,6 +1549,13 @@ test("mission rejects foreign Coordinator claims and duplicate dispatches", asyn
   await assert.rejects(missions.admit("root", "another-call", task), /not-authorized/);
   await missions.claim("root", "child", task.prompt);
   await assert.rejects(missions.claim("root", "foreign-child", task.prompt), /claim-invalid/);
+  // Its Task has returned; a scheduled prompt or another agent's message still continues the same Coordinator.
+  await missions.update("root", state => { state.dispatchOpen = false; state.phase = "submitted"; });
+  assert.equal(await missions.claim("root", "child", "It is noon; continue."), "It is noon; continue.");
+  assert.equal((await missions.required("root")).phase, "running");
+  await assert.rejects(missions.claim("root", "foreign-child", "It is noon; continue."), /claim-invalid/);
+  await missions.update("root", state => { state.phase = "completed"; });
+  await assert.rejects(missions.claim("root", "child", "One more thing."), /claim-invalid/);
 }));
 
 test("mission admits a paraphrased Coordinator label while keeping the opaque request reference", async () => fixture(async directory => {
