@@ -525,6 +525,15 @@ const legacyNativeReviewerRoleRules: readonly NativePermissionRule[] = [
   ...["shell", "webfetch", "subagent", "question", "edit", "edit", "edit"].map(action => ({ action, resource: "*", effect: "deny" as const })),
 ];
 export const nativeReviewerRoleRules: readonly NativePermissionRule[] = legacyNativeReviewerRoleRules.filter(rule => rule.action !== "shell");
+/**
+ * A host can keep a model process, with the tool list it started with, until the whole turn ends (Claude Agent does).
+ * Tools that appear when a Reviewer starts correcting are then called but unknown to that process: it reports "No such
+ * tool available" although the host runs them. List them from the start. No real path or call matches this resource,
+ * so the native denies above still refuse every use until correction selects its own permissions.
+ */
+const correctionToolsListed: readonly NativePermissionRule[] =
+  ["edit", ...agentToolRegistry.roles["dog-reviewer"].correction_tool_families.workspace.map(name => `${agentToolRegistry.tool_prefix}${name}`)]
+    .map(action => ({ action, resource: "sortie-dogs:only-while-correcting", effect: "allow" as const }));
 function shippedReviewerBlock(rules: readonly NativePermissionRule[]): { start: number; rules: readonly NativePermissionRule[] } | undefined {
   for (const shipped of [legacyNativeReviewerRoleRules, nativeReviewerRoleRules]) {
     for (let start = rules.length - shipped.length; start >= 0; start--) {
@@ -714,27 +723,26 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
   /** Offer each role its own tools. A compaction offers the same ones: a provider caches them in front of everything else. */
   const offerTools = async (event: JsonObject): Promise<string | undefined> => {
     if (!record(event.tools)) return undefined;
+    const reviewer = event.agent === "dog-reviewer-v010" || correctionAgent(event.agent);
     const correcting = correctionAgent(event.agent) && !!await hooks.reviewerCorrectionScope?.(String(event.sessionID));
     const logicalRole = canonicalAgent(V010_RUNTIME_PROFILE, String(event.agent));
     const role = logicalRole ? (agentToolRegistry.roles as Record<string, { tool_families: Record<string, string[]>;
       correction_tool_families?: Record<string, string[]>; native_tool_families?: Record<string, string[]>;
       correction_native_tool_families?: Record<string, string[]> }>)[logicalRole] : undefined;
-    const families = role ? [...Object.values(role.tool_families), ...(correcting ? Object.values(role.correction_tool_families ?? {}) : [])] : [];
+    const families = role ? [...Object.values(role.tool_families), ...Object.values(role.correction_tool_families ?? {})] : [];
     const allowed = role ? [...new Set(families.flat())] : undefined;
     const nativeFamilies = role ? [...Object.values(role.native_tool_families ?? {}),
       ...(correcting ? Object.values(role.correction_native_tool_families ?? {}) : [])] : [];
     const allowedNativeTools = new Set(nativeFamilies.flat());
     for (const key of Object.keys(event.tools)) {
-      if ((event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) && !correcting &&
-           ["edit", "write", "patch"].includes(key)) { delete event.tools[key]; continue; }
       if (key.startsWith("fh_") && !allowedNativeTools.has(key)) { delete event.tools[key]; continue; }
       if (!key.startsWith("sortie_")) continue;
       if (!allowed || !key.startsWith("sortie_v010_") || !allowed.includes(key.slice("sortie_v010_".length))) delete event.tools[key];
     }
-    if (event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) {
+    if (reviewer) {
       const tools = reviewerModelToolOrder(event.tools);
       event.tools = tools;
-      return `Native tools actually available in this request: ${Object.keys(tools).sort().join(", ")}. Use these tools directly; do not infer missing tools or ask the root to transcribe source.`;
+      return `Native tools actually available in this request: ${Object.keys(tools).sort().join(", ")}. Use these tools directly; do not infer missing tools or ask the root to transcribe source. edit, write, patch and the write-gate and finish tools are refused until ${agentToolRegistry.tool_prefix}repair_review admits your correction.`;
     }
     return undefined;
   };
@@ -782,7 +790,7 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
       const rules = agent.permissions, shipped = rules && shippedReviewerBlock(rules);
       if (!rules || !shipped) return;
       agent.permissions = [...rules.slice(0, shipped.start), ...shipped.rules.filter(rule => rule.action !== "shell"),
-        ...rules.slice(shipped.start + shipped.rules.length)];
+        ...correctionToolsListed, ...rules.slice(shipped.start + shipped.rules.length)];
     });
   });
   const activeSessions = owningServiceSessionActive();

@@ -3855,7 +3855,7 @@ test("preview plugin exports only its own serial capabilities and ignores ordina
   assert.equal(profileTool(V010_RUNTIME_PROFILE, "sortie_check_contract"), "sortie_v010_check_contract");
 }));
 
-test("Build after a cancelled Sortie turn treats the old interruption as historical, not its own tool gate", async () => fixture(async root => {
+test("Build answering in a Mission conversation keeps the Mission open and stays outside Sortie", async () => fixture(async root => {
   const hooks = await SortieDogsV010Plugin({ directory: root });
   await hooks["chat.message"]!({ sessionID: "root", agent: "dog-operator", messageID: "old-user" }, {
     message: { id: "old-user", agent: "dog-operator", model: { providerID: "openai", modelID: "gpt-6-sol" } },
@@ -3870,7 +3870,13 @@ test("Build after a cancelled Sortie turn treats the old interruption as histori
     message: { id: "new-user", agent: "build", model: { providerID: "openai", modelID: "gpt-6-sol" } },
     parts: [{ type: "text", text: "Investigate this independently with Build" }],
   });
-  assert.equal((await new OperatorMissionRuntime(root, V010_RUNTIME_PROFILE).required("root")).phase, "cancelled");
+  assert.equal((await missions.required("root")).phase, "open");
+  assert.notEqual((await operators.required("root")).phase, "cancelled");
+  const kept: { system: string[] } = { system: [] };
+  await hooks["experimental.chat.system.transform"]!({ sessionID: "root" }, kept);
+  assert.match(kept.system.join("\n"), /SORTIE_MISSION_OPEN:[\s\S]*nothing was cancelled[\s\S]*dog-operator/u);
+  assert.doesNotMatch(kept.system.join("\n"), /SORTIE_RUNTIME_PROFILE/u);
+  await missions.update("root", state => { state.phase = "cancelled"; });
   const output: { system: string[] } = { system: [] };
   await hooks["experimental.chat.system.transform"]!({ sessionID: "root" }, output);
   assert.match(output.system.join("\n"), /SORTIE_PROFILE_INACTIVE:[\s\S]*not a restriction[\s\S]*native tools/u);

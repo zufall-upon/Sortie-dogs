@@ -195,7 +195,7 @@ test("correction execution permits focused tests/formatter/generator; formal pro
     await f.finish(dispatch, "author", inlineReport());
     assert.equal((await f.tool("root", "complete_mission")).status, "succeeded");
     assert.equal(whollyDisabled("shell", f.registry()["dog-reviewer-v010"]!.permissions), false, "ordinary Reviewer retains native observations after restoration");
-    assert.equal(whollyDisabled("edit", f.registry()["dog-reviewer-v010"]!.permissions), true);
+    assert.equal(evaluate("edit", "result.txt", f.registry()["dog-reviewer-v010"]!.permissions).effect, "deny");
   } finally { await f.dispose(); }
 });
 
@@ -334,7 +334,7 @@ for (const role of ["dog-operator", "dogs-coordinator"]) test(`original-target n
     f.agents.root!.permissions = [rule("allow")];
     assert.equal(await f.permission("root", "subagent", dispatch.input.agent), "allow", "later session allow overrides original agent deny");
     assert.equal(await f.permission("unrelated", "subagent", dispatch.input.agent, true), "deny", "configured deny precedes saved allow");
-    assert.equal(whollyDisabled("edit", f.registry()["dog-reviewer-v010"]!.permissions), true);
+    assert.equal(evaluate("edit", "result.txt", f.registry()["dog-reviewer-v010"]!.permissions).effect, "deny");
     f.agents.root!.agent = "dog-operator";
     await f.tool("root", "cancel_operator", { reason: "explicit-cancellation" });
   } finally { await f.dispose(); }
@@ -400,7 +400,11 @@ test("installed client 2.0.18 and converted role tool snapshots support correcti
       assert(tool in context.tools, "context filtering retains the real snapshot's repair tool");
     }
     const reviewer = f.registry()["dog-reviewer-v010"]!;
-    assert.equal(whollyDisabled("edit", reviewer.permissions), true);
+    // Listed from the start, because a model process may keep its first tool list for the whole turn; still refused.
+    for (const action of ["edit", "sortie_v010_bind_write_gate", "sortie_v010_release_write_gate", "sortie_v010_operator_status", "sortie_v010_expand_unit"]) {
+      assert.equal(whollyDisabled(action, reviewer.permissions), false, action);
+      for (const resource of ["*", "result.txt", "/project/result.txt"]) assert.equal(evaluate(action, resource, reviewer.permissions).effect, "deny", `${action} ${resource}`);
+    }
     assert.equal(whollyDisabled("shell", reviewer.permissions), false);
   } finally { await f.dispose(); }
 });
@@ -483,6 +487,11 @@ for (const mode of ["cancel", "agent-change", "native-launch-error", "background
           else if (mode === "agent-change") {
             f.agents.root!.agent = "build";
             await f.prompt("root", "Use Build for a different request.");
+            assert.equal((await f.missions.required("root")).corrections![0]!.status, "running", "another agent's turn does not stop the correction");
+            await f.start();
+            f.agents.root!.agent = "dog-operator";
+            await f.prompt("root", "Stop the correction.");
+            await f.tool("root", "cancel_operator", { reason: "explicit-cancellation" });
           } else {
             await f.after(correction, "Native Job running", { sessionID: "author", status: "running" });
             f.terminal("author", "Native correction failed", true);

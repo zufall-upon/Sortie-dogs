@@ -1549,6 +1549,13 @@ test("mission rejects foreign Coordinator claims and duplicate dispatches", asyn
   await assert.rejects(missions.admit("root", "another-call", task), /not-authorized/);
   await missions.claim("root", "child", task.prompt);
   await assert.rejects(missions.claim("root", "foreign-child", task.prompt), /claim-invalid/);
+  // Its Task has returned; a scheduled prompt or another agent's message still continues the same Coordinator.
+  await missions.update("root", state => { state.dispatchOpen = false; state.phase = "submitted"; });
+  assert.equal(await missions.claim("root", "child", "It is noon; continue."), "It is noon; continue.");
+  assert.equal((await missions.required("root")).phase, "running");
+  await assert.rejects(missions.claim("root", "foreign-child", "It is noon; continue."), /claim-invalid/);
+  await missions.update("root", state => { state.phase = "completed"; });
+  await assert.rejects(missions.claim("root", "child", "One more thing."), /claim-invalid/);
 }));
 
 test("mission admits a paraphrased Coordinator label while keeping the opaque request reference", async () => fixture(async directory => {

@@ -521,7 +521,7 @@ test("V2 cache-ledger storage failure preserves current state and in-process app
   } finally { cleanup?.(); }
 });
 
-test("Reviewer model tool order keeps genuine read-only definitions as a deterministic prefix across correction admission", async () => {
+test("a Reviewer is offered the same tools and policy before, during and after its correction", async () => {
   const fixture = contextFixture();
   const transforms: Array<Parameters<NonNullable<OpenCodeV2Context["agent"]>["transform"]>[0]> = [];
   let registry: Record<string, any>;
@@ -556,14 +556,11 @@ test("Reviewer model tool order keeps genuine read-only definitions as a determi
     assert.equal(initial.tools.shell, definitions.shell, "native shell observation is available before correction without replacement definitions");
     assert.equal(initial.tools.fh_docker_read, definitions.fh_docker_read);
     assert.ok(!Object.hasOwn(initial.tools, "fh_docker_exec"), "read-only Docker inspection is not author execution");
-    for (const forbidden of ["patch", "sortie_v010_bind_write_gate", "sortie_v010_expand_unit", "sortie_v010_finish_direct_unit", "sortie_v010_operator_status", "sortie_v010_release_write_gate"]) {
-      assert(!Object.hasOwn(initial.tools, forbidden), `${forbidden} is not advertised before real correction admission`);
-    }
     correcting = true;
     const corrected = event("dog-reviewer-correction-v010-0123456789abcdef");
     await fixture.sessionHooks.get("context")!(corrected);
-    assert.deepEqual(Object.keys(corrected.tools).slice(0, Object.keys(initial.tools).length), Object.keys(initial.tools),
-      "newly authorized tools append after every initial Reviewer definition rather than interleaving");
+    const native = (tools: object) => Object.keys(tools).filter(name => name !== "fh_docker_exec");
+    assert.deepEqual(native(corrected.tools), native(initial.tools), "a model process started before the correction already knows every tool");
     assert.deepEqual(Object.keys(corrected.tools).toSorted(), names.toSorted(), "same genuine tool set, no invented hidden executor");
     for (const name of names) assert.equal(corrected.tools[name], definitions[name], "native definition/executor binding identity preserved");
     const shuffled = event("dog-reviewer-correction-v010-0123456789abcdef", [...names].reverse());
@@ -3989,13 +3986,15 @@ for (const phase of ["cancelled", "completed"] as const) for (const reload of [f
       history.coordinator!.push({ id: "msg_child", type: "user" });
       await fixture.toolHooks.get("execute.after")!({ ...dispatch, status: "completed",
         result: { content: "Job running", metadata: { sessionID: "coordinator", status: "running" } } });
-      if (phase === "completed") await missions.update("root", state => { state.phase = "completed"; state.dispatchOpen = false; });
       rootAgent = "build";
+      await fixture.sessionHooks.get("prompt")!({ sessionID: "root", messageID: "msg_aside", prompt: { text: "A question for Build" } });
+      assert.equal((await missions.required("root")).phase, "running");
+      assert.deepEqual(interrupted, [], "changing agent interrupts nobody while the Mission is open");
+      await missions.update("root", state => { state.phase = phase; state.dispatchOpen = false; });
       await fixture.sessionHooks.get("prompt")!({ sessionID: "root", messageID: "msg_build",
         prompt: { text: "Continue independently in Build" } });
       const terminal = await missions.required("root");
       assert.equal(terminal.phase, phase);
-      if (phase === "cancelled") assert.ok(interrupted.includes("coordinator"));
       history.coordinator!.push({ id: "msg_terminal", type: "assistant", error: { message: "Interrupted" } });
       if (reload) { cleanup?.(); cleanup = await V2Plugin.setup(context); }
       for (let attempt = 0; attempt < 2; attempt++) {
