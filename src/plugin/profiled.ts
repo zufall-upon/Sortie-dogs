@@ -22,7 +22,7 @@ import { normalizeExecutionScope, normalizeManifestScope, normalizeRelativePath 
 import { OperatorMissionRuntime, mergedMissionUnits, missionAcceptanceSummary, missionPacket, missionPlan, missionReviewAccepted, missionReviewIndependent, missionReviewScope, missionReviewTask,
   missionCommandOutcome, missionConversationContext, missionExecutionComplete, missionExecutionRecoveryAction, missionExecutionStatus, missionOperationCommandMatch,
   missionOperationBlocksLaunch, missionOperationCommandDecorated, missionOperationCommandRebind, missionOperationDirectoryMatch, missionOperationInputHash, missionOperationRecoveryUnresolved,
-  missionOperationSummary, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, MISSION_REFERENCE, type OperatorMission } from "../core/operator-mission.js";
+  missionOperationSummary, missionTitle, missionValidationCommand, missionReviewTraces, missionReviewVerdict, missionSelfRecheckReport, MISSION_REFERENCE, type OperatorMission } from "../core/operator-mission.js";
 import { publishMissionProgress } from "./mission-progress.js";
 import { formatWorkQuantity, planWorkQuantity } from "../core/work-quantity.js";
 import { cachedWorkProgress, forgetWorkSession, observeActorWork, workRootForActor } from "../core/work-quantity-observations.js";
@@ -1152,8 +1152,23 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         return undefined;
       }
     }
+    const setAsideNotes = new Map<string, Record<string, unknown>>();
+    /** Missions the user can return to; empty for the usual single Mission. */
+    async function setAsideMissions(root: string): Promise<Record<string, unknown>> {
+      const kept = await missions.setAside(root);
+      return kept.length ? { set_aside_missions: kept.map(item => ({ mission_id: item.id, title: missionTitle(item.requirements[0]!.text),
+        set_aside_at: item.setAside!.at })), set_aside_hint: `Unfinished and kept as they were. To continue one: ${profile.toolPrefix}start_mission with its mission_id.` } : {};
+    }
+    /** Native work of this Mission the host shows as running. Nothing is handed over, so an unavailable history does not block. */
+    async function missionWorkActive(root: string, mission: OperatorMission, run: OperatorState | undefined): Promise<string | undefined> {
+      if (mission.dispatchOpen || await input.nativeBackground?.awaiting(root)) return "coordinator_dispatch_active";
+      if (run?.runID === mission.runID && run?.units.some(unit => unit.status === "running")) return "unit_running";
+      if ((await reconcileReview(root, mission)).active) return "review_active";
+      const active = payload(await session("active", {}).catch(() => undefined));
+      return mission.coordinator && record(active) && Object.hasOwn(active, mission.coordinator) ? "coordinator_active" : undefined;
+    }
     function locationObservation(root: string) {
-      return { project_root: input.directory, ...(locationDiscoveryErrors.has(root) ? {
+      return { ...setAsideNotes.get(root), project_root: input.directory, ...(locationDiscoveryErrors.has(root) ? {
         location_discovery: { status: "unavailable", reason: locationDiscoveryErrors.get(root),
           next_action: "Use a known Coordinator's native location to resume. Absence here does not prove absence in other locations." },
       } : {}) };
@@ -1346,6 +1361,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         `For a concrete adjustment, use ${profile.toolPrefix}plan_units with proposed units, reason and handoff_context, then dispatch its returned same-Coordinator continuation. ` +
         "Preserve required checks through lawful registration/replanning and reuse current evidence. Otherwise continue normally; no extra approval or logging-only step.";
       const packet: Record<string, unknown> = { ...missionPacket(mission, run), project_root: input.directory,
+        ...(mission.earlierRun && mission.runID === null ? { earlier_run: { run_id: mission.earlierRun.runID, units: mission.earlierRun.units,
+          note: "These results are still in the files. Plan only the remaining work and include the checks acceptance needs; checks from this earlier run are history." } } : {}),
         coordinator_dispatch: mission.dispatchOpen ? "active" : ["completed", "cancelled"].includes(mission.phase) ? "terminal" : "resumable" };
       if (mission.coordinator === null && mission.authorContinuation?.blocked && !["completed", "cancelled"].includes(mission.phase)) {
         return { ...packet, ...continuationPacket(mission) };
@@ -1874,6 +1891,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         budget: packet.budget, accounting_scope: packet.accounting_scope, attempts: packet.attempts,
         ...(packet.ledger_diagnostic ? { ledger_diagnostic: packet.ledger_diagnostic } : {}),
         next_action: typeof packet.next_action === "string" ? packet.next_action : null,
+        ...(packet.set_aside_missions ? { set_aside_missions: packet.set_aside_missions, set_aside_hint: packet.set_aside_hint } : {}),
         ...(record(packet.acceptance_summary) ? { observations: {
           operation: packet.acceptance_summary.operation,
           formal_validation: packet.acceptance_summary.formal_validation,
@@ -1917,6 +1935,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           const completion = run?.phase === "awaiting-acceptance" ? await operatorCompletionReadiness(root!, run) : undefined;
            const acceptanceSummary = await missionAcceptanceSummary(mission, run, operators, acceptanceValidationObservation);
             const packet: Record<string, unknown> = { acceptance_summary: acceptanceSummary, ...missionDispatchPacket(mission, run), budget,
+            ...(context.sessionID === root ? await setAsideMissions(root) : {}),
             ...(completion ? { completion, ...(!completion.ready ? { next_action: mission.coordinator === null &&
                 completion.blockers.some(item => item.reason === "source-changed" || item.reason === "candidate-changed")
                 ? `Fast-lane: source or candidate changed after formal validation. Call ${planUnits} with reason and ` +
@@ -3117,7 +3136,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         : "Use the recommendation and already-known context: when a meaningful formal check and useful unit are already known, plan_units can dispatch its Worker directly. Otherwise dispatch this Coordinator Task now; it may implement here or delegate during actual work. Do not investigate merely to decide the route or discover a check for Operator planning.";
     }
     tools[startMission] = { description: `Operator: save current requirements and recommend preferred_executor from the original instruction and already-known context, without a routing investigation. The host retains the original request verbatim. Clear bounded work normally suits Worker; coupled design, ambiguous requirements or cross-system integration normally suit Coordinator direct execution. Follow explicit user choices. When the user explicitly requires the same prior author, supply author_continuation with the exact short user quote and actual work directory; include reviewer_quote for an explicit same-Reviewer requirement. Never manually append an old session ID. Coordinator may revise this advisory recommendation during useful work, not a mandatory reassessment. With known unit facts and meaningful formal checks, include unit now (and execution for an operation): worker/default can dispatch its Worker directly; coordinator retains these facts for its own execution choice. Unknown checks are resolved during actual work, not an Operator preflight. Investigation/edit/check/requested commit stay with the chosen author before applicable Review. ${MISSION_GIT_SCOPE} intent=replace follows an actual user requirement change, retaining unchanged constraints and cumulative spend; for mission-source-reconciliation-required use the saved requirements when they reflect that change. intent=new is separate work in another location.`,
-      args: { requirements: { ...stringList, minItems: 1, maxItems: 64 } as never,
+      args: { requirements: { ...stringList, minItems: 1, maxItems: 64, "x-sortie-optional": true,
+          description: "Complete current requirements in the user's words. Omit only with mission_id." } as never,
         vision: missionVisionSchema as never,
         work_quantities: { type: ["array", "object", "string", "number", "boolean", "null"], items: {}, additionalProperties: true, "x-sortie-optional": true,
           minLength: 0, maxLength: 65535, minItems: 0, maxItems: 4096,
@@ -3131,14 +3151,46 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         prohibited_write: { ...stringList, description: "Only explicit path prohibitions from the user or applicable instructions. Never infer a parent glob from project/repository names, semantic 'do not modify the product', or the complement of estimated unit.write. Preserve the authorized clone and exact prohibited paths; semantic constraints stay in requirements.", "x-sortie-optional": true } as never,
         author_continuation: authorContinuationSchema as never,
         kind: { type: "string", enum: ["implementation", "operation"], description: "Use operation for running an existing benchmark, command or procedure. The host records its actual execution separately from setup and checks.", "x-sortie-optional": true } as never,
-        intent: { type: "string", enum: ["", "continue", "new", "replace"], "x-sortie-optional": true } as never }, execute: async (args, context) => {
+        mission_id: { type: "string", "x-sortie-optional": true,
+          description: "Only to return to a Mission listed in set_aside_missions. Its saved requirements, results and Coordinator are used; omit the other arguments." } as never,
+        intent: { type: "string", enum: ["", "continue", "new", "replace"], "x-sortie-optional": true,
+          description: "new: separate work; an unfinished idle Mission is kept as it is and can be continued later by mission_id. replace: the user changed or dropped the current Mission's requirements; it is cancelled. continue: the same work." } as never }, execute: async (args, context) => {
         await requireRoot(context.sessionID);
         if (args.preferred_executor !== undefined && !["coordinator", "worker"].includes(args.preferred_executor)) throw new Error("mission-preferred-executor-invalid");
         if (args.intent !== undefined && !["", "continue", "new", "replace"].includes(args.intent)) throw new Error("mission-intent-invalid");
         return serializeDispatchTransition(context.sessionID, async () => {
-          const existing = await reconcileMissionDispatch(context.sessionID);
-          const prior = await operators.read(context.sessionID);
+          setAsideNotes.delete(context.sessionID);
+          let existing = await reconcileMissionDispatch(context.sessionID);
+          let prior = await operators.read(context.sessionID);
           const requirements = (args as Record<string, unknown>).requirements;
+          const returning = typeof args.mission_id === "string" && args.mission_id && args.mission_id !== existing?.id ? args.mission_id : undefined;
+          if (returning && !(await missions.setAside(context.sessionID)).some(item => item.id === returning)) return JSON.stringify({
+            status: "mission-not-set-aside", mission_id: returning, ...await setAsideMissions(context.sessionID),
+            next_action: "Nothing changed. Use a listed mission_id, or omit it to work on the current Mission." });
+          const open = existing && !["completed", "cancelled"].includes(existing.phase);
+          if (args.mission_id && args.mission_id === existing?.id) return JSON.stringify({ ...locationObservation(context.sessionID),
+            ...missionDispatchPacket(existing, prior), budget: await control!.currentBudget(context.sessionID) });
+          // Separate work does not have to end, replace or silently reuse the Mission that is open here.
+          if (existing && open && !input.executionHost && (returning || args.intent === "new" && Array.isArray(requirements) &&
+              JSON.stringify(requirements) !== JSON.stringify(existing.requirements.map(item => item.text)))) {
+            const active = await missionWorkActive(context.sessionID, existing, prior);
+            const { task: _task, ...packet } = missionDispatchPacket(existing, prior);
+            if (active) return JSON.stringify({ ...packet, status: "mission-current-work-active", reason: active,
+              next_action: "Nothing was started or changed: the current Mission still has running work. Let it finish, then repeat this call; " +
+                "the current Mission will be kept and can be continued later. Do not use intent=replace for separate work, because that cancels it." });
+            await missions.putAside(context.sessionID, existing.id, prior);
+            await operators.release(context.sessionID);
+            setAsideNotes.set(context.sessionID, await setAsideMissions(context.sessionID));
+            existing = undefined; prior = await operators.read(context.sessionID);
+          }
+          if (returning) {
+            await missions.recoverRequest(context.sessionID, await missionHistory(context.sessionID));
+            await operators.release(context.sessionID);
+            const mission = await missions.resumeAside(context.sessionID, returning);
+            setAsideNotes.set(context.sessionID, await setAsideMissions(context.sessionID));
+            return JSON.stringify({ ...locationObservation(context.sessionID), ...missionDispatchPacket(mission),
+              budget: await control!.currentBudget(context.sessionID) });
+          }
           const authorRequest = (args as Record<string, unknown>).author_continuation;
           if (authorRequest !== undefined && (!record(authorRequest) ||
               typeof authorRequest.request_quote !== "string" || !authorRequest.request_quote.trim() ||
@@ -3156,7 +3208,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
               prior && prior.runID === existing.runID && Array.isArray(requirements) &&
               JSON.stringify(requirements) !== JSON.stringify(existing.requirements.map(item => item.text))) {
             return JSON.stringify({ ...missionDispatchPacket(existing, prior), status: "mission-contract-change-requires-replace",
-              next_action: `The Worker contract is already frozen. Call ${startMission} with intent=replace and the current complete requirements to cancel owned work and replace its contract; do not forward free text into the Worker.` });
+              next_action: `The Worker contract is already frozen. For separate work call ${startMission} with intent=new; this Mission is kept. If the user changed this work, call ${startMission} with intent=replace and the current complete requirements to cancel owned work and replace its contract; do not forward free text into the Worker.` });
           }
           if (args.intent === "replace" && existing && !existing.dispatchOpen && existing.runID === null &&
               existing.phase !== "cancelled" && existing.phase !== "completed" &&
@@ -5191,6 +5243,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         if (JSON.parse(result).status === "succeeded") {
           const completed = await missions.update(context.sessionID, state => { state.phase = "completed"; });
           await closeTestDebtInventory(`${input.directory}\0${completed.root}`);
+          return JSON.stringify({ ...JSON.parse(result), ...await setAsideMissions(context.sessionID) });
         }
         return result;
       } };
@@ -5432,6 +5485,10 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             `Select ${profileAgent(profile, "dog-coordinator")} in the parent conversation to start or continue one.`);
           const prompt = textPart.text;
           const mission = await missions.read(root);
+          const kept = mission?.coordinator === chat.sessionID ? undefined
+            : (await missions.setAside(root)).find(item => item.coordinator === chat.sessionID);
+          if (kept) throw new Error(`operator-grant-invalid: this Coordinator's Mission is set aside, so the message was not delivered. ` +
+            `As ${profileAgent(profile, "dog-coordinator")}, continue it with ${profile.toolPrefix}start_mission mission_id=${kept.id}.`);
           if (mission?.coordinator === chat.sessionID && !await openMission(root)) throw new Error(
             `operator-grant-invalid: this Coordinator's Mission is ${mission.phase}, so the message was not delivered. ` +
             `As ${profileAgent(profile, "dog-coordinator")}, register the new work with ${profile.toolPrefix}start_mission intent=replace.`);

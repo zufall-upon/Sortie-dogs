@@ -200,6 +200,10 @@ export interface CodexNotStartedProof {
   ownerGeneration: string;
 }
 export interface OperatorMission {
+  /** Only in the kept copy of an open Mission the user left for separate work. */
+  setAside?: { at: string };
+  /** What was built before the Mission was set aside. Its files remain; its checks belong to that earlier run. */
+  earlierRun?: { runID: string; units: { title: string; status: string; write: string[]; validation: string[] }[] };
   /** Native transport identity; execution and recovery remain in this Mission. */
   executionHost?: "codex";
   /** Adapter liveness only; unit execution/settlement remain in the existing run ledger. */
@@ -722,6 +726,48 @@ export class OperatorMissionRuntime {
       matches.push(state);
     }
     return matches.length === 1 ? matches[0] : undefined;
+  }
+  /** Open Missions of this session kept beside the current one, oldest first. */
+  async setAside(root: string): Promise<OperatorMission[]> {
+    const current = (await this.read(root))?.id, prefix = `${digest(root)}.mission-`;
+    const directory = join(this.projectRoot, this.profile.stateDirectory, "missions");
+    const names = await readdir(directory).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return []; throw error; });
+    const found: OperatorMission[] = [];
+    for (const name of names.filter(name => name.startsWith(prefix) && name.endsWith(".json")).sort()) {
+      const state = await this.load<OperatorMission>(join(directory, name));
+      if (state?.setAside && state.root === root && state.id !== current) found.push(state);
+    }
+    return found.sort((a, b) => a.setAside!.at.localeCompare(b.setAside!.at));
+  }
+  /** Keep the open Mission under its own name. The session then has no current Mission. */
+  putAside(root: string, id: string, run: OperatorState | undefined): Promise<void> {
+    return this.serial(root, async () => {
+      const state = await this.loadMission(root);
+      if (state?.id !== id || state.dispatchOpen || ["completed", "cancelled"].includes(state.phase)) throw new Error("mission-set-aside-stale");
+      await this.save(this.file(root, `.${id}`), { ...state, setAside: { at: new Date().toISOString() },
+        ...(run && run.runID === state.runID ? { earlierRun: { runID: run.runID, units: run.units.map(({ unit, status }) => ({ title: unit.title,
+          status, write: [...unit.write], validation: [...unit.validation] })) } } : {}) });
+      await rm(this.file(root), { force: true });
+    });
+  }
+  /**
+   * Make a kept Mission current again with its requirements, history and Coordinator. The goal ledger has moved on to other
+   * work, so the next run is planned afresh and earlier checks are history, not current proof.
+   */
+  resumeAside(root: string, id: string): Promise<OperatorMission> {
+    return this.serial(root, async () => {
+      const file = this.file(root, `.${id}`), kept = await this.load<OperatorMission>(file), current = await this.loadMission(root);
+      if (!kept?.setAside || kept.root !== root || current && !["completed", "cancelled"].includes(current.phase)) throw new Error("mission-set-aside-stale");
+      const { setAside: _at, supersededRunID: _run, ...state } = kept;
+      Object.assign(state, { phase: state.coordinator ? "running" : "open", runID: null, submission: null, requirementsReplaced: true });
+      for (const correction of state.corrections ?? []) if (["prepared", "running", "ready"].includes(correction.status) && !correction.selfRecheck) correction.status = "cancelled";
+      const request = await this.load<MissionRequest>(this.file(root, ".request"));
+      if (request && !state.requests.some(item => item.id === request.id)) state.requests.push(request);
+      if (current) await this.save(this.file(root, `.${current.id}`), current);
+      await this.save(this.file(root), state);
+      await rm(file, { force: true });
+      return state;
+    });
   }
   private async save(file: string, value: unknown): Promise<void> {
     if (record(value) && value.version === "0.12" && typeof value.root === "string") {
