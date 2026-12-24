@@ -299,11 +299,11 @@ test('planning and implementation share a staged validation workflow without new
     /No exhaustive matrix/, /\.sortie-env\//, /Do not spawn nested subagents/,
     /PROCESS_DEFECT: local:/, /TRUE_BLOCKER: external:/, /host repair diagnostics/,
     /not before execution/, /foreground native shell calls/]) assert.match(worker, boundary);
-  assert.ok(worker.length <= 3000, `complete generated Worker asset: ${worker.length}`);
+  assert.ok(worker.length <= 3050, `complete generated Worker asset: ${worker.length}`);
   const body = missionWorkerContent(V010_RUNTIME_PROFILE);
   const prose = body.slice(body.indexOf('---', 3) + 3);
-  assert.ok(body.length <= 2600, `common Worker content: ${body.length}`);
-  assert.ok(prose.length <= 2500, `common Worker prose: ${prose.length}`);
+  assert.ok(body.length <= 2650, `common Worker content: ${body.length}`);
+  assert.ok(prose.length <= 2550, `common Worker prose: ${prose.length}`);
   t.diagnostic(JSON.stringify({ generated_worker_asset_chars: worker.length, common_worker_chars: body.length,
     common_worker_prose_chars: prose.length }));
   assert.match(worker, /bind_write_gate with exact project_root and manifest_path=operation_manifest/);
@@ -342,7 +342,7 @@ test('native CLI init installs the validation workflow in each active mission ro
         assert.match(installed, /check result\/error\/state/);
         assert.match(installed, /independent Review after return/);
         assert.equal(installed.split(MISSION_TEST_GATE_WORKER).length, 2);
-        assert.ok(installed.length <= 3000, `complete installed Worker asset: ${installed.length}`);
+        assert.ok(installed.length <= 3050, `complete installed Worker asset: ${installed.length}`);
         t.diagnostic(JSON.stringify({ installed_worker_asset_chars: installed.length }));
       }
     }

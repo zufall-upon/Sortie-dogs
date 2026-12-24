@@ -5861,14 +5861,15 @@ test("a child coordinator request with stale assets redispatches once to a fresh
         parts: [{ type: "text", text: "continue the benchmark" }],
       },
     );
-    const redispatched = (error: unknown) => {
-      assert.ok(isFreshSessionError(error, "child-lineage", "redispatch-queued"));
-      assert.ok(error instanceof FreshSessionRequiredError && error.result.status === "redispatch-queued");
+    const redispatched = (...statuses: ("redispatch-queued" | "redispatched")[]) => (error: unknown) => {
+      assert.ok(statuses.some(status => isFreshSessionError(error, "child-lineage", status)));
+      assert.ok(error instanceof FreshSessionRequiredError && "source_session_id" in error.result);
       assert.equal(error.result.source_session_id, "child");
       return true;
     };
-    await assert.rejects(invoke, redispatched);
-    await assert.rejects(invoke, redispatched);
+    await assert.rejects(invoke, redispatched("redispatch-queued"));
+    // The first redispatch may already have finished; either way there is only one.
+    await assert.rejects(invoke, redispatched("redispatch-queued", "redispatched"));
     await new Promise((resolve) => setTimeout(resolve, 250));
 
     assert.equal(creates, 1);

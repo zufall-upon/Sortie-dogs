@@ -42,9 +42,10 @@ test("a checkpoint keeps every request that fits, recent work and the current st
   assert.equal(checkpoint([{ type: "compaction", status: "completed", summary: "あ".repeat(45_000) }, user("x")]), undefined, "a long one too");
 });
 
-function host(history: unknown[], options: { prefix?: string; eligible?: boolean; saved?: Map<string, unknown> } = {}) {
+function host(history: unknown[], options: { prefix?: string; sortie?: boolean; reader?: () => string; saved?: Map<string, unknown> } = {}) {
   const compacted: string[] = [], saved = options.saved ?? new Map<string, unknown>();
-  const cold = new ColdResume({ history: async () => history, compact: async id => { compacted.push(id); }, eligible: async () => options.eligible !== false,
+  const cold = new ColdResume({ history: async () => history, compact: async id => { compacted.push(id); }, current: async () => ({ reader: options.reader?.() ?? "op", sortie: options.sortie !== false }),
+    reader: message => String(message.agent ?? "op"), sortie: message => message.agent !== "build",
     storage: { get: async key => saved.get(key), set: async (key, value) => { saved.set(key, value); }, remove: async key => { saved.delete(key); } },
     prefix: options.prefix ?? "host-1 plugin-1" });
   return { cold, compacted, saved };
@@ -71,11 +72,28 @@ test("a restart on the same release keeps a warm conversation, and a new release
   assert.deepEqual(updated.compacted, ["s"]);
 });
 
+test("an agent or model that cannot read the conversation from its own cache continues from a checkpoint", async () => {
+  const by = (id: string, agent: string, ago: number, cached: number) => ({ ...assistant(id, Date.now() - ago, cached), agent });
+  let reader = "op";
+  const history: unknown[] = [user("do it"), by("a", "op", 60_000, 300_000)];
+  const taken = host(history, { reader: () => reader, saved: new Map([["v2-cache-prefix:s", "host-1 plugin-1"]]) });
+  await taken.cold.beforeStep("s"); assert.deepEqual(taken.compacted, [], "its own warm conversation");
+  reader = "build"; await taken.cold.beforeStep("s"); assert.deepEqual(taken.compacted, ["s"], "the change is noticed at once, within the hour");
+
+  const now = Date.now(), read = (message: Record<string, unknown>) => String(message.agent);
+  const back = [user("do it"), by("a", "op", 10 * 60_000, 300_000), by("b", "build", 60_000, 330_000)];
+  assert.equal(mustRewrite(back, false, now, "op", read), false, "returning soon reads all but the short detour");
+  assert.equal(mustRewrite([user("x"), by("a", "op", 2 * HOUR, 300_000), by("b", "build", 60_000, 330_000)], false, now, "op", read), true);
+  assert.equal(mustRewrite([user("x"), by("a", "op", 60_000, 90_000)], false, now, "build", read), false, "short enough to send again");
+  const foreign = host([user("x"), by("a", "build", 60_000, 300_000)], { sortie: false, reader: () => "plan" });
+  await foreign.cold.beforeStep("s"); assert.deepEqual(foreign.compacted, [], "two other agents are not ours");
+});
+
 test("other agents and hosts without a public compaction keep the whole conversation", async () => {
-  const history = [user("do it"), assistant("a", Date.now() - 2 * HOUR, 300_000)];
-  const build = host(history, { eligible: false }); await build.cold.beforeStep("s");
+  const history = [user("do it"), { ...assistant("a", Date.now() - 2 * HOUR, 300_000), agent: "build" }];
+  const build = host(history, { sortie: false, reader: () => "build" }); await build.cold.beforeStep("s");
   assert.deepEqual(build.compacted, []); assert.equal(await build.cold.retried("s"), undefined);
-  const old = new ColdResume({ history: async () => history, eligible: async () => true, prefix: "old" });
+  const old = new ColdResume({ history: async () => history, current: async () => ({ reader: "op", sortie: true }), reader: () => "op", sortie: () => true, prefix: "old" });
   await old.beforeStep("s"); assert.equal(await old.retried("s"), undefined);
 });
 

@@ -940,10 +940,13 @@ test("project-local tool dependency directory symlinks remain verifiable, and ou
   assert.ok(changed);
   assert.notEqual(changed.candidate, pinned.candidate);
   await rm(join(root, "node_modules"));
-  await symlink(resolve("_testenv"), join(root, "node_modules"), "dir");
+  // Its own directory: other tests write to _testenv while this one runs.
+  const outside = await mkdtemp(resolve("_testenv/outward-link-"));
+  await symlink(outside, join(root, "node_modules"), "dir");
   const outward = await refreshProtectedSnapshot(root, pinned.binding);
   assert.ok(outward, "an outward directory link is pinned by its own identity");
   assert.notEqual(outward.candidate, changed.candidate, "redirecting a dependency outside the project is still visible");
+  await rm(outside, { recursive: true });
   await rm(join(root, "node_modules"));
   await symlink(".sortie-env/node_modules", join(root, "node_modules"), "dir");
   await symlink("../..", join(root, ".sortie-env/node_modules/loop"), "dir");

@@ -100,7 +100,7 @@ required review, accepted criteria and cumulative budget intact; this workflow a
 `;
 
 /** Worker-only projection; planning/review authorities retain the complete shared workflow. */
-export const WORKER_VALIDATION_WORKFLOW = `Batch edits, reconcile requirements/diff, run focused tests, then every registered formal check exactly in order:
+export const WORKER_VALIDATION_WORKFLOW = `Each call resends all context: combine known steps. Batch edits, reconcile requirements/diff, run focused tests, then every registered formal check exactly in order:
 separate foreground native shell calls; no tee/redirect/wrapper. Diagnostics lack formal evidence.
 Rerun affected checks and required broad checks when contract/freshness requires; never drop required validation; no stale/unrun proof.
 Check matched caller/output tests.
