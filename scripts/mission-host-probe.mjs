@@ -10,7 +10,8 @@
 // scout:    delegate, after the Operator asked a Scout that needs more than eight reads to answer.
 // sequence: two parts with the same final check, planned one after the other, each in a fresh Worker.
 // switch:   the user answers two messages with Build, once while the Worker runs and once to add work through the
-//           existing Coordinator, then returns to the Operator, which accepts the same Mission.
+//           existing Coordinator, then returns to the Operator, which accepts the same Mission. Build then takes over
+//           the long Operator conversation, whose cache only the Operator can read, from a checkpoint.
 // codemode: the host's `full_codemode` flag, on by default in OpenCode Dev, where models reach read and shell
 //           only through scripts sent to `execute`.
 import assert from 'node:assert/strict';
@@ -46,6 +47,7 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     model: `mock/${/coordinator|worker|reviewer/u.exec(task.subagent_type)[0]}` } });
   const ended = () => messages.filter(message => text(message.content).includes('state="completed"')).length;
   if (role === 'build') {
+    if (seen(LATER)) return 'Nothing is left.';
     if (!seen(FOLLOW)) return 'Build answered.';
     return tasks.some(task => task.args.prompt === FOLLOW) ? 'Build passed it on.'
       : { name: 'subagent', args: { agent: 'dogs-coordinator', description: 'Follow-up', prompt: FOLLOW, sessionID: child } };
@@ -151,7 +153,7 @@ function startModel(scenario, project) {
     const event = value => response.write(`data: ${typeof value === 'string' ? value : JSON.stringify({ id: `r${requests.length}`, object: 'chat.completion.chunk', created: 1, model: role, ...value })}\n\n`);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     event({ choices: [{ index: 0, delta, finish_reason: null }] });
-    const size = scenario === 'cold' && (role === 'worker' || answer === 'Finished.') ? 150_000 : 10;
+    const size = scenario === 'cold' && role === 'worker' || ['cold', 'switch'].includes(scenario) && answer === 'Finished.' ? 150_000 : 10;
     event({ choices: [{ index: 0, delta: {}, finish_reason: typeof answer === 'string' ? 'stop' : 'tool_calls' }], usage: { prompt_tokens: size, completion_tokens: 5, total_tokens: size + 5 } });
     event('[DONE]'); response.end();
   });
@@ -212,6 +214,10 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
       if (mission?.phase === 'completed') break;
       await new Promise(wait => setTimeout(wait, 500));
     }
+    if (scenario === 'switch') {
+      await until(() => model.requests.some(item => item.answer === 'Finished.')); await new Promise(wait => setTimeout(wait, 2_000));
+      await run(LATER, ['--session', root()], ['build', 'mock/build']);
+    }
     if (scenario === 'cold') {
       const answered = () => model.requests.some(item => item.role === 'operator' && item.answer === 'Finished.');
       while (!answered() && Date.now() < deadline) await new Promise(wait => setTimeout(wait, 500));
@@ -250,7 +256,11 @@ if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.arg
     assert.ok(!result.requests.some(item => typeof item.answer === 'string' && /^(?:Title|SCRIPT_ERROR)/u.test(item.answer) && item.messages > 3), 'a model was asked to summarize');
   }
   if (['limit', 'cold'].includes(result.scenario)) assert.ok(result.requests.some(item => item.role === 'worker' && item.at > result.limited_at + 40_000), 'the Worker did not resume after the reset');
-  if (result.scenario === 'switch') assert.ok(result.requests.some(item => item.answer === 'Build passed it on.'), 'Build could not reach the Coordinator');
+  if (result.scenario === 'switch') {
+    assert.ok(result.requests.some(item => item.answer === 'Build passed it on.'), 'Build could not reach the Coordinator');
+    const later = result.requests.filter(item => item.role === 'build' && item.later);
+    assert.ok(later.length === 1 && later[0].checkpoint, 'the agent that took over paid for the whole conversation');
+  }
   if (result.scenario === 'sequence') {
     assert.equal(result.second, `${NOTE}\n`, 'the second part was not written');
     assert.equal(new Set(result.tools.filter(item => /PASS --twice/u.test(item.output)).map(item => item.session)).size, 2, 'both parts ran in one context');

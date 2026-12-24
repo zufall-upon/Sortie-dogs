@@ -1,6 +1,6 @@
 /**
- * A provider forgets a conversation it has not seen for about an hour, and a changed host or plugin changes the text
- * in front of it. The next request then pays for the whole conversation again, however small its own work is. When
+ * A provider forgets a conversation it has not seen for about an hour. It also keeps one copy per model and per text in
+ * front of the conversation, which another agent, host or plugin release changes. The next request then pays for the whole conversation again, however small its own work is. When
  * that is about to happen to a long Sortie conversation, continue it from a short checkpoint instead. The checkpoint
  * quotes the saved conversation and costs no model call; the host keeps the newest messages beside it.
  */
@@ -16,7 +16,7 @@ export const LONG_CONTEXT = 120_000;
 const QUOTED = 12_000, QUOTED_USER = 8_000;
 /** A longer previous checkpoint is left to the host, whose model condenses it properly. */
 const PREVIOUS = 40_000;
-const STATE = "## Current Sortie state", NOTE = "This checkpoint quotes the saved conversation after a long pause; no model wrote it.";
+const STATE = "## Current Sortie state", NOTE = "This checkpoint quotes the saved conversation after its provider cache was lost; no model wrote it.";
 
 /** Latin text is about four characters a token, Japanese about one. */
 export function estimateTokens(text: string): number {
@@ -30,12 +30,19 @@ const promptTokens = (message: Value): number => {
   return [tokens.input, cache.read, cache.write].reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0);
 };
 
+/** `reader` names what one cached copy belongs to: the agent's role and the model. */
+export type Reader = (message: Value) => string;
+const answers = (history: unknown) => list(history).filter(message => message.type === "assistant" && promptTokens(message) > 0);
+
 /** `history` is the active context: the last compaction and everything after it. */
-export function mustRewrite(history: unknown, prefixChanged: boolean, now = Date.now()): boolean {
-  const last = list(history).filter(message => message.type === "assistant" && promptTokens(message) > 0).at(-1);
+export function mustRewrite(history: unknown, prefixChanged: boolean, now = Date.now(), current?: string, reader?: Reader): boolean {
+  const all = answers(history), last = all.at(-1);
   if (!last || promptTokens(last) < LONG_CONTEXT) return false;
-  // The provider saw the conversation when that request started, not when its tools finished.
-  return prefixChanged || now - created(last) >= CACHE_LIFETIME;
+  // The provider saw the conversation when a request started, not when its tools finished. An agent or model that
+  // answered here within the hour still has its copy up to that point.
+  const kept = prefixChanged ? undefined : all.filter(message => now - created(message) < CACHE_LIFETIME &&
+    (current === undefined || !reader || reader(message) === current)).at(-1);
+  return promptTokens(last) - (kept ? promptTokens(kept) : 0) >= LONG_CONTEXT;
 }
 
 const clip = (text: string, limit: number) => text.length <= limit ? text
@@ -117,14 +124,18 @@ export function recent(history: unknown, budget = 15_000): string {
 interface Host {
   history(sessionID: string): Promise<unknown>;
   compact?(sessionID: string): Promise<unknown>;
-  eligible(sessionID: string): Promise<boolean>;
+  /** Who sends the next request. */
+  current(sessionID: string): Promise<{ reader: string; sortie: boolean } | undefined>;
+  reader: Reader;
+  /** Whether a saved answer came from a Sortie role. */
+  sortie(message: Value): boolean;
   storage?: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; remove?(key: string): Promise<void> };
   /** Whatever decides the text in front of the conversation: host and plugin release. */
   prefix: string;
 }
 
 export class ColdResume {
-  private readonly seen = new Map<string, number>();
+  private readonly seen = new Map<string, { at: number; reader: string }>();
   private readonly tried = new Map<string, string>();
   private readonly waiting = new Set<string>();
   constructor(private readonly host: Host) {}
@@ -132,17 +143,20 @@ export class ColdResume {
 
   /** The active conversation when its next request would rewrite all of it, asked at most once per provider response. */
   private async due(sessionID: string): Promise<Value[] | undefined> {
-    const now = Date.now(), before = this.seen.get(sessionID);
-    this.seen.set(sessionID, now);
-    if (!this.host.compact || before !== undefined && now - before < CACHE_LIFETIME) return undefined;
-    if (!await this.host.eligible(sessionID)) { this.seen.delete(sessionID); return undefined; }
-    const changed = before === undefined && await this.host.storage?.get(this.key(sessionID)) !== this.host.prefix;
+    if (!this.host.compact) return undefined;
+    const now = Date.now(), before = this.seen.get(sessionID), current = await this.host.current(sessionID);
+    if (!current) return undefined;
+    this.seen.set(sessionID, { at: now, reader: current.reader });
+    if (before && before.reader === current.reader && now - before.at < CACHE_LIFETIME) return undefined;
+    const changed = current.sortie && before === undefined && await this.host.storage?.get(this.key(sessionID)) !== this.host.prefix;
     if (changed) await this.host.storage?.set(this.key(sessionID), this.host.prefix);
-    const history = list(await this.host.history(sessionID));
-    if (!mustRewrite(history, changed, now)) return undefined;
-    const last = String(history.filter(message => message.type === "assistant").at(-1)?.id);
-    if (this.tried.get(sessionID) === last) return undefined;
-    this.tried.set(sessionID, last);
+    const history = list(await this.host.history(sessionID)), last = answers(history).at(-1);
+    // Another agent's own conversation is not ours to shorten; one it takes over from a Sortie role is.
+    if (!current.sortie && !(last && this.host.sortie(last))) return undefined;
+    if (!mustRewrite(history, changed, now, current.reader, this.host.reader)) return undefined;
+    const id = String(history.filter(message => message.type === "assistant").at(-1)?.id);
+    if (this.tried.get(sessionID) === id) return undefined;
+    this.tried.set(sessionID, id);
     return history;
   }
 

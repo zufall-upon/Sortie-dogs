@@ -534,6 +534,11 @@ export const nativeReviewerRoleRules: readonly NativePermissionRule[] = legacyNa
 const correctionToolsListed: readonly NativePermissionRule[] =
   ["edit", ...agentToolRegistry.roles["dog-reviewer"].correction_tool_families.workspace.map(name => `${agentToolRegistry.tool_prefix}${name}`)]
     .map(action => ({ action, resource: "sortie-dogs:only-while-correcting", effect: "allow" as const }));
+/** A Reviewer correcting under its session alias keeps the role's instructions and tools, so it reads the same cache. */
+function cacheReader(value: Record<string, unknown>): string {
+  const agent = string(value.agent) ?? "", model = record(value.model) ? value.model : {};
+  return JSON.stringify([canonicalAgent(V010_RUNTIME_PROFILE, agent) ?? agent, model.providerID, model.id]);
+}
 function shippedReviewerBlock(rules: readonly NativePermissionRule[]): { start: number; rules: readonly NativePermissionRule[] } | undefined {
   for (const shipped of [legacyNativeReviewerRoleRules, nativeReviewerRoleRules]) {
     for (let start = rules.length - shipped.length; start >= 0; start--) {
@@ -715,10 +720,11 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
   const everyIdle = new Map<string, boolean>();
   const cold = new ColdResume({ history: sessionID => context.session.context({ sessionID }), storage: context.storage,
     ...(context.session.compact ? { compact: (sessionID: string) => context.session.compact!({ sessionID }) } : {}),
-    eligible: async sessionID => {
+    current: async sessionID => {
       const info = await context.session.get({ sessionID });
-      return record(info) && canonicalAgent(V010_RUNTIME_PROFILE, string(info.agent)) !== undefined;
+      return record(info) ? { reader: cacheReader(info), sortie: canonicalAgent(V010_RUNTIME_PROFILE, string(info.agent)) !== undefined } : undefined;
     },
+    reader: cacheReader, sortie: message => canonicalAgent(V010_RUNTIME_PROFILE, string(message.agent)) !== undefined,
     prefix: `${context.app?.version ?? "unknown"} ${V010_RUNTIME_ASSET_VERSION}` });
   /** Offer each role its own tools. A compaction offers the same ones: a provider caches them in front of everything else. */
   const offerTools = async (event: JsonObject): Promise<string | undefined> => {
