@@ -2225,7 +2225,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
       const profile = loaded?.validationProfile ?? DEFAULT_PLUGIN_OPTIONS.validationProfile;
       const scope = coordinatorOwned ? "full" : profile === "fast" ? "static" : profile === "assurance" ? "related" : "targeted";
       const owner = validationOwner(scope);
-      const request: ValidationBudgetRequest = { run_id: goal.goal_id, operation_id: toolInput.callID,
+      let request: ValidationBudgetRequest = { run_id: goal.goal_id, operation_id: toolInput.callID,
         source_snapshot: snapshot.source, candidate: validationCandidate(snapshot.source, snapshot.candidate),
         command: [rawCommand], environment: validationEnvironment(directory, dockerWorkspace), scope, owner,
         expected_evidence: [...new Set(criteria.flatMap((criterion) => [criterion.criterion_id, ...criterion.oracle_coverage,
@@ -2233,6 +2233,14 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
         marginal_value: { unmet_criteria: criteria.map(criterion => criterion.criterion_id), risk_hypothesis: null },
         reason: "acceptance", ...(requiredExecution && dispatchCallID
           ? { required_execution: { admission: dispatchCallID, call_id: toolInput.callID } } : {}) };
+      // Evidence is bound to one goal and revision. A pass from before the current one can neither be reused nor
+      // make this check redundant, so the check runs again.
+      const scopeStart = goalSnapshot.records.map(({ event }) => isGoalAcceptance(event) || event.kind === "goal.revised").lastIndexOf(true);
+      const plainKey = validationEvidenceKey(request), passed = ({ event }: (typeof goalSnapshot.records)[number]) =>
+        event.kind === "validation.settled" && event.evidence_key === plainKey && event.outcome === "passed" && event.exit_code === 0;
+      const earlierPass = request.required_execution === undefined && goalSnapshot.records.slice(0, scopeStart).some(passed) &&
+        !goalSnapshot.records.slice(scopeStart).some(passed);
+      if (earlierPass) request = { ...request, required_execution: { admission: dispatchCallID ?? toolInput.callID, call_id: toolInput.callID } };
       const evidenceKey = validationEvidenceKey(request);
       const durable = goalSnapshot.records.flatMap(({ event }) =>
         event.kind === "unit.settled" || event.kind === "unit.evidence-reconciled" ? event.evidence : [])
@@ -2278,7 +2286,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
           // evidence remains denied by reserveValidation before this limit is considered.
           const validationLimit = Math.max(goal.budget?.max_units ?? 1, goal.validation_budget.consumed + 1);
           const mode = validationJoinOptions(args!);
-          const joinable = input.authorizeValidationJoin !== undefined && !dockerRequest && !requiredExecution && mode !== undefined &&
+          const joinable = input.authorizeValidationJoin !== undefined && !dockerRequest && !requiredExecution && !earlierPass && mode !== undefined &&
             snapshot.binding.freshness !== undefined && ["bash", "shell"].includes(toolInput.tool) &&
             !/[;&|\n\r`$<>]/u.test(rawCommand) && (repairResume === undefined || repairResume.retryAuthorization === null);
           const binding = snapshot.binding;

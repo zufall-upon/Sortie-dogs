@@ -1,5 +1,5 @@
 // Runs whole Missions on the real OpenCode V2 host with a scripted local model: no credentials, no model cost.
-// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|cold|scout|sequence|switch] [codemode]
+// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|cold|scout|sequence|switch|aside] [codemode]
 // delegate: a Worker receives a note while it runs, uses ordinary shell forms and a multiline check.
 // relaunch: our own hook refuses an operation once; the Coordinator then runs it, is checked by review_mission
 //           itself, and an unusable Reviewer choice still leads to an independent Review.
@@ -12,6 +12,8 @@
 // switch:   the user answers two messages with Build, once while the Worker runs and once to add work through the
 //           existing Coordinator, then returns to the Operator, which accepts the same Mission. Build then takes over
 //           the long Operator conversation, whose cache only the Operator can read, from a checkpoint.
+// aside:    the user asks for separate work while the first Mission waits for acceptance. The second is completed first;
+//           the first is then continued by its own Coordinator, checked again and accepted.
 // codemode: the host's `full_codemode` flag, on by default in OpenCode Dev, where models reach read and shell
 //           only through scripts sent to `execute`.
 import assert from 'node:assert/strict';
@@ -27,9 +29,10 @@ const text = value => typeof value === 'string' ? value : Array.isArray(value) ?
 const json = value => { try { return JSON.parse(value.slice(value.indexOf('{'), value.lastIndexOf('}') + 1)); } catch { return undefined; } };
 
 const REMOVE = 'rm -r -- fixture-output';
-const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], cold: [], scout: [], sequence: [], switch: [] };
+const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], cold: [], scout: [], sequence: [], switch: [], aside: [] };
 const SCOUT_READS = 12, LATER = 'Is anything left to do?', COLD_AFTER = 20;
 const ASIDE = 'A question for Build only.', FOLLOW = 'Please also record the follow-up.', BACK = 'Operator, please accept it.';
+const SEPARATE = 'Separately, please write the second file now.', RETURN = 'Go back to the first request and finish it.';
 
 /** Each role answers from what it has already done in this conversation, like a very predictable model. */
 export function script(role, messages, scenario = 'delegate', project = '') {
@@ -51,6 +54,20 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (!seen(FOLLOW)) return 'Build answered.';
     return tasks.some(task => task.args.prompt === FOLLOW) ? 'Build passed it on.'
       : { name: 'subagent', args: { agent: 'dogs-coordinator', description: 'Follow-up', prompt: FOLLOW, sessionID: child } };
+  }
+  if (role === 'operator' && scenario === 'aside') {
+    const named = name => calls.filter(call => call.name === name), starts = named('sortie_v010_start_mission'), completes = named('sortie_v010_complete_mission');
+    const start = args => ({ name: 'sortie_v010_start_mission', args });
+    const next = () => { const { task } = json(result(starts.at(-1).id)), call = send(task); if (task.sessionID ?? task.task_id) call.args.sessionID = task.sessionID ?? task.task_id; return call; };
+    if (!starts.length) return start({ requirements: ['Write the requested fact into out/result.txt'], preferred_executor: 'coordinator' });
+    if (tasks.length < starts.length) return next();
+    if (starts.length === 1) return !seen(SEPARATE) ? 'Waiting for the user.' : start({ intent: 'new', requirements: ['Write out/second.txt'], preferred_executor: 'worker',
+      unit: { title: 'Write second', objective: 'Write second', read: ['check.mjs'], write: ['out/second.txt'], validation: ['node check.mjs\nnode check.mjs --twice'] } });
+    if (ended() < starts.length) return 'Waiting for the team.';
+    if (!did('sortie_v010_review_mission')) return { name: 'sortie_v010_review_mission', args: { risk_tags: [] } };
+    if (completes.length < starts.length - 1) return { name: 'sortie_v010_complete_mission', args: {} };
+    if (starts.length === 2) return !seen(RETURN) ? 'The second file is done.' : start({ mission_id: json(result(completes[0].id)).set_aside_missions[0].mission_id });
+    return 'Finished.';
   }
   if (role === 'operator') {
     if (seen(LATER)) return 'Nothing is left.';
@@ -87,16 +104,17 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (!did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'The directory was removed once and the fact was recorded.' } };
     return 'Candidate submitted.';
   }
-  if (role === 'coordinator' && scenario === 'sequence') {
+  if (role === 'coordinator' && ['sequence', 'aside'].includes(scenario)) {
     const plans = calls.filter(call => call.name === 'sortie_v010_plan_units');
     const part = name => ({ name: 'sortie_v010_plan_units', args: { executor: 'worker', reason: name, units: [{ title: `Write ${name}`, objective: `Write ${name}`,
       read: ['check.mjs'], write: [`out/${name}.txt`], validation: ['node check.mjs\nnode check.mjs --twice'] }] } });
-    if (!plans.length) return part('result');
+    const count = name => calls.filter(call => call.name === name).length, rounds = seen(RETURN) ? 2 : 1;
+    if (!plans.length || scenario === 'aside' && plans.length < rounds) return part('result');
     if (tasks.length < plans.length) return send(json(result(plans.at(-1).id)).task);
     if (ended() < plans.length) return 'Waiting for the Worker.';
-    if (plans.length === 1) return part('second');
-    if (!did('sortie_v010_review_mission')) return { name: 'sortie_v010_review_mission', args: { risk_tags: [] } };
-    if (!did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'Both parts were written and checked.' } };
+    if (plans.length === 1 && scenario === 'sequence') return part('second');
+    if (count('sortie_v010_review_mission') < rounds) return { name: 'sortie_v010_review_mission', args: { risk_tags: [] } };
+    if (count('sortie_v010_submit_mission') < rounds) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'Both parts were written and checked.' } };
     return 'Candidate submitted.';
   }
   if (role === 'coordinator') {
@@ -117,7 +135,7 @@ export function script(role, messages, scenario = 'delegate', project = '') {
   if (relaunch) return shells.length ? 'PROCESS_DEFECT: the removal was refused before it started.' : { name: 'shell', args: { command: REMOVE, workdir: project } };
   // Ordinary shell forms that used to be refused: a variable destination outside the scope and heredoc comparisons.
   if (!shells.length) return { name: 'shell', args: { command: 'set -eu\nscratch="$PWD/scratch-$$"\nmkdir -p "$scratch" out\nnode - <<\'JS\'\nif (3 > 2) console.log("compared");\nJS\nsleep 6' } };
-  if (scenario === 'sequence' && shells.length === 1) {
+  if (['sequence', 'aside'].includes(scenario) && shells.length === 1) {
     const name = seen('Write second') ? 'second' : 'result';
     return { name: 'shell', args: { command: `printf '%s\\n' '${NOTE}' > out/${name}.txt` } };
   }
@@ -207,11 +225,17 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
       await until(async () => (await state('missions')).phase === 'submitted'); await new Promise(wait => setTimeout(wait, 2_000));
       await run(BACK, ['--session', root()]);
     }
+    let first, second;
+    if (scenario === 'aside') {
+      const settled = async phase => { let value; await until(async () => (value = await state('missions').catch(() => undefined))?.phase === phase); await new Promise(wait => setTimeout(wait, 2_000)); return value?.id; };
+      first = await settled('submitted'); await run(SEPARATE, ['--session', root()]);
+      second = await settled('completed'); await run(RETURN, ['--session', root()]);
+    }
     const deadline = Date.now() + (['limit', 'cold'].includes(scenario) ? 180_000 : 90_000);
     let mission;
     while (Date.now() < deadline) {
       mission = await state('missions').catch(() => undefined);
-      if (mission?.phase === 'completed') break;
+      if (mission?.phase === 'completed' && (!first || mission.id === first)) break;
       await new Promise(wait => setTimeout(wait, 500));
     }
     if (scenario === 'switch') {
@@ -232,7 +256,7 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
     const tools = parts.map(part => ({ session: part.session, name: part.name, status: part.state?.status,
       error: part.state?.error?.message, output: text(part.state?.content).slice(0, 700) }));
     const notes = read("select session_id, data from session_message where type = 'synthetic'").map(row => ({ session: row.session_id, ...JSON.parse(row.data) }));
-    const result = { scenario, codemode, host: fixture.cliVersion, package: fixture.pkg.version, code, phase: mission?.phase, attempts: mission?.attempts?.map(item => [item.kind, item.status]),
+    const result = { scenario, codemode, missions: [first, second, mission?.id], host: fixture.cliVersion, package: fixture.pkg.version, code, phase: mission?.phase, attempts: mission?.attempts?.map(item => [item.kind, item.status]),
       review: mission?.review && [mission.review.mode, mission.review.verdict], removed: await access(join(project, 'fixture-output')).then(() => false, () => true),
       file: await readFile(join(project, 'out/result.txt'), 'utf8').catch(() => null), second: await readFile(join(project, 'out/second.txt'), 'utf8').catch(() => null), tools, notes: notes.map(item => ({ session: item.session, source: item.metadata?.source, interim: /^<[^>]* state="running"/u.test(text(item.text)) })),
       limited_at: model.requests.limited, requests: model.requests, stderr: stderr.slice(-2000), project };
@@ -260,6 +284,11 @@ if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.arg
     assert.ok(result.requests.some(item => item.answer === 'Build passed it on.'), 'Build could not reach the Coordinator');
     const later = result.requests.filter(item => item.role === 'build' && item.later);
     assert.ok(later.length === 1 && later[0].checkpoint, 'the agent that took over paid for the whole conversation');
+  }
+  if (result.scenario === 'aside') {
+    const [first, second, last] = result.missions;
+    assert.ok(first && second && first !== second && last === first, 'the separate work replaced the first Mission');
+    assert.equal(result.second, `${NOTE}\n`, 'the separate work was not done');
   }
   if (result.scenario === 'sequence') {
     assert.equal(result.second, `${NOTE}\n`, 'the second part was not written');

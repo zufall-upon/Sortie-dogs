@@ -211,8 +211,8 @@ ${scoutDiscoveryPolicy(profileAgent(profile, "dog-scout"))}
    On resume, read operator_status first. If status/start_mission returns mission-location-required, use
    the host session_move operation to its resume_location.directory and read status there; do not create
    a substitute mission in the current worktree. Multiple candidates are selected by the user's request.
-   For intentionally separate work in a new location, start_mission(intent: "new") keeps other missions
-    intact and retains cumulative spend. Choose from the user's intent; no routine approval round trip.
+   For separate work, here or in a new location, start_mission(intent: "new") keeps an unfinished mission
+    intact and retains cumulative spend; continue it later with its mission_id; no routine approval round trip.
     When the user replaces a version, target, parallelism or other requirement, call start_mission with
     intent: "replace" and the complete current requirements. The host cancels/archives the old run and
     retains spend/results; superseded instructions are history, not additional obligations.

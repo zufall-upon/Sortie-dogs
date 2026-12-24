@@ -803,6 +803,17 @@ export class OperatorRuntime {
       if (OperatorRuntime.writes.get(key) === next) OperatorRuntime.writes.delete(key);
     }
   }
+  /** Archive this session's idle run so the next Mission starts without it. Spend stays in the goal ledger. */
+  release(root: string): Promise<void> {
+    return this.serial(root, async () => {
+      const current = await this.read(root);
+      if (!current) return;
+      if (current.units.some(unit => unit.status === "running")) throw new Error("mission-set-aside-run-active");
+      await writeFile(current.phase === "cancelled" ? `${this.file(root)}.${current.runID}.archive` : this.replanArchivePath(current),
+        JSON.stringify(current), { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+      await rm(this.file(root), { force: true });
+    });
+  }
   private serial<T>(root: string, operation: () => Promise<T>): Promise<T> {
     const key = this.file(root);
     const next = (OperatorRuntime.transactions.get(key) ?? Promise.resolve()).catch(() => undefined).then(operation);
