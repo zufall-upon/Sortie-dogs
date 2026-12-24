@@ -724,10 +724,12 @@ test("background settlement inspection failure leaves prompt, context and compac
       for (const hook of ["context", "compaction"]) {
         const event = { sessionID: "root", agent: "dog-operator", system: [], messages: [], tools: {} };
         await fixture.sessionHooks.get(hook)!(event);
-        assert.match(JSON.stringify(event.system), /SORTIE_BACKGROUND_RECONCILIATION_UNAVAILABLE/);
-        assert.match(JSON.stringify(event.system), /directory entry not superset of prefix/);
-        assert.match(JSON.stringify(event.system), /acceptance.*not.*proven/i);
-        assert.match(JSON.stringify(event.system), hook === "context" ? /CURRENT_MISSION/ : /ORIGINAL_REQUIREMENTS_AND_SPEND/);
+        const added = JSON.stringify(hook === "context" ? event.system : event.messages);
+        assert.match(added, /SORTIE_BACKGROUND_RECONCILIATION_UNAVAILABLE/);
+        assert.match(added, /directory entry not superset of prefix/);
+        assert.match(added, /acceptance.*not.*proven/i);
+        assert.match(JSON.stringify(event.system), /CURRENT_MISSION/);
+        if (hook === "compaction") assert.match(added, /ORIGINAL_REQUIREMENTS_AND_SPEND/);
       }
       const saved = await fixture.context.storage!.get("v2-background-dispatches:root") as any[];
       assert.equal(saved[0].terminal, "succeeded", "native completion survives inspection failure");
@@ -763,7 +765,7 @@ test("Reviewer model tool order never changes other agents' native tool set or i
   } finally { cleanup?.(); }
 });
 
-for (const heading of ["帰還報告", "Return Report"]) for (const format of ["legacy", "compact", "summary"]) test(`V2 final request retains the verbatim host return card (${heading}, ${format}); only compaction omits it without mutating history`, async () => {
+for (const heading of ["帰還報告", "Return Report"]) for (const format of ["legacy", "compact", "summary"]) test(`V2 final request retains the verbatim host return card (${heading}, ${format}); a summary request repeats it unchanged`, async () => {
   const fixture = contextFixture();
   const card = format === "legacy"
     ? `<details>\n<summary><strong>🐾 SORTIE DOGS — ${heading}</strong></summary>\n\nfull host metrics\n\n</details>`
@@ -792,39 +794,17 @@ for (const heading of ["帰還報告", "Return Report"]) for (const format of ["
     "experimental.chat.system.transform": async () => {}, "experimental.session.compacting": async () => {},
   })).setup(fixture.context);
   try {
-    const pending = { sessionID: "root", agent: "dog-operator", system: [], messages, tools: {} };
-    await fixture.sessionHooks.get("compaction")!(pending);
-    assert.deepEqual(pending.messages, original, "compaction before final delivery must retain the current turn's exact card and instruction");
-    for (const hook of ["context", "compaction"]) {
-      const event = { sessionID: "root", agent: "dog-operator", system: [],
-        messages: [...messages, { role: "user", content: [{ type: "text", text: "Next request" }] }], tools: {} };
-      await fixture.sessionHooks.get(hook)!(event);
-      assert.deepEqual(messages, original, "projection never changes saved messages or packet objects");
-      for (const index of [2, 3, 4]) {
-        const part = event.messages[index].content[0] as any;
-        const projected = part.result.type === "json" ? part.result.value
-          : JSON.parse(part.result.type === "text" ? part.result.value : part.result.value[0].text);
-        if (hook === "context") {
-          assert.deepEqual(projected, packet, "the actual final model request must contain the exact host metrics and delivery instruction");
-          assert.equal(projected.return_report, card);
-        } else {
-          const { return_report: _card, return_report_instruction: _instruction, ...preserved } = packet;
-          assert.deepEqual(projected, { ...preserved, return_report_retained: projected.return_report_retained,
-            return_report_instruction: projected.return_report_instruction });
-          assert.match(projected.return_report_retained, /saved in this tool result/);
-          assert.match(projected.return_report_instruction, /Do not regenerate or repeat/);
-          assert.equal(projected.return_report, undefined);
-        }
-        assert.deepEqual(part.metadata, { keep: true });
-        assert.deepEqual(part.providerMetadata, { openai: { keep: true } });
-        assert.equal(Object.getPrototypeOf(event.messages[index]), Object.getPrototypeOf(messages[index]));
-      }
-      assert.equal((event.messages[4].content[0] as any).result.value[1], file);
-      for (const index of [0, 1, 5, 6, 7, 8, 9, 10]) assert.equal(event.messages[index], messages[index]);
-      const once = JSON.stringify(event.messages);
-      await fixture.sessionHooks.get(hook)!(event);
-      assert.equal(JSON.stringify(event.messages), once, "projection is idempotent");
-    }
+    const request = { sessionID: "root", agent: "dog-operator", system: [] as unknown[], tools: {},
+      messages: [...messages, { role: "user", content: [{ type: "text", text: "Next request" }] }] as any[] };
+    const sent = structuredClone(request.messages);
+    await fixture.sessionHooks.get("context")!(request);
+    assert.deepEqual(request.messages, sent, "the model request must contain the exact host metrics and delivery instruction");
+    const compaction = { ...request, system: [] as unknown[], messages: structuredClone(sent) };
+    await fixture.sessionHooks.get("compaction")!(compaction);
+    assert.deepEqual(compaction.messages.slice(0, -1), sent, "a summary request repeats the conversation so the provider reads it from its cache");
+    assert.deepEqual(compaction.system, request.system);
+    assert.match(compaction.messages.at(-1).content[0].text, /already delivered return report card out of the summary/);
+    assert.deepEqual(messages, original, "projection never changes saved messages or packet objects");
   } finally { cleanup?.(); }
 });
 
@@ -5054,9 +5034,10 @@ test("V2 server plugin registers tools and translates public hooks without chang
   const system = { sessionID: "root", system: [] as unknown[] };
   await fixture.sessionHooks.get("context")!(system);
   assert.deepEqual(system.system, [{ type: "text", text: "V2_SYSTEM" }]);
-  const compaction = { sessionID: "root", system: [] as unknown[] };
+  const compaction = { sessionID: "root", system: [] as unknown[], messages: [] as any[] };
   await fixture.sessionHooks.get("compaction")!(compaction);
-  assert.deepEqual(compaction.system, [{ type: "text", text: "V2_COMPACTION" }]);
+  assert.deepEqual(compaction.system, [{ type: "text", text: "V2_SYSTEM" }]);
+  assert.match(compaction.messages.at(-1).content[0].text, /V2_COMPACTION/);
   const permission = { sessionID: "root", action: "edit", resources: ["file.txt"], effect: "ask" };
   await fixture.permissionHooks.get("evaluate")!(permission);
   assert.equal(permission.effect, "deny");
@@ -5065,7 +5046,7 @@ test("V2 server plugin registers tools and translates public hooks without chang
   assert.equal(fixture.aborted(), true);
 });
 
-test("V2 compaction excludes Sortie schemas even when it bypasses the normal context filter", async () => {
+test("V2 compaction offers each agent the tools of its normal requests", async () => {
   const fixture = contextFixture();
   const cleanup = await V2Plugin.setup(fixture.context);
   try {
@@ -5076,6 +5057,15 @@ test("V2 compaction excludes Sortie schemas even when it bypasses the normal con
     assert.ok("sortie_v010_reflection" in compaction.tools);
     await fixture.sessionHooks.get("compaction")!(compaction);
     assert.deepEqual(Object.keys(compaction.tools), ["read"]);
+    for (const agent of ["dog-operator", "dogs-coordinator", "dog-worker-v010"]) {
+      const request = { sessionID: agent, agent, system: [] as unknown[], messages: [], tools: { ...exposed, read: { name: "read" } } };
+      const summary = { ...request, system: [] as unknown[], messages: [], tools: { ...request.tools } };
+      await fixture.sessionHooks.get("context")!(request);
+      await fixture.sessionHooks.get("compaction")!(summary);
+      assert.deepEqual(Object.keys(summary.tools), Object.keys(request.tools));
+      assert.ok(Object.keys(summary.tools).some(name => name.startsWith("sortie_v010_")));
+      assert.deepEqual(summary.system, request.system);
+    }
   } finally { cleanup?.(); }
 });
 

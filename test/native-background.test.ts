@@ -158,6 +158,32 @@ test("cold native log reconciles interrupted launches and excludes late old-gene
   assert.deepEqual(settled, ["new-call:interrupted"]);
 });
 
+test("a child cut off by a host restart keeps its unit until it really ends", async () => {
+  const f = fixture(), settled: string[] = [];
+  const create = () => new NativeBackgroundLifecycle(f.context, async dispatch => { settled.push(`${dispatch.callID}:${dispatch.terminal}`); });
+  let lifecycle = create();
+  await lifecycle.admit("root", "call", { agent: "dog-worker-v010", prompt: "write" });
+  await lifecycle.bind("root", "child", "dog-worker-v010", "write", "prompt");
+  f.history.child!.push({ id: "prompt", type: "user" });
+  await lifecycle.launched("root", "call", "child", true);
+  await lifecycle.event({ type: "session.execution.interrupted", created: Date.now(), data: { sessionID: "child", reason: "shutdown" } });
+  f.history.child!.push({ id: "cut", type: "assistant", finish: "error", error: { type: "aborted", message: "Step interrupted" } });
+  lifecycle = create();
+  await lifecycle.reconcile("root");
+  assert.equal(await lifecycle.awaiting("root"), true, "the host continues this child after the restart");
+  f.history.child!.push({ type: "synthetic", metadata: { notice: "restart" } }, { id: "done", type: "assistant", finish: "stop", content: [{ type: "text", text: "DONE" }] });
+  await lifecycle.reconcile("root");
+  assert.deepEqual(settled, ["call:succeeded"]);
+
+  await lifecycle.admit("root", "stopped", { agent: "dog-worker-v010", prompt: "again", sessionID: "child" });
+  await lifecycle.bind("root", "child", "dog-worker-v010", "again", "prompt-2");
+  f.history.child!.push({ id: "prompt-2", type: "user" });
+  await lifecycle.launched("root", "stopped", "child", true);
+  f.history.child!.push({ id: "aborted", type: "assistant", error: { type: "aborted", message: "Step interrupted" } }, { type: "idle", outcome: "interrupted" });
+  await lifecycle.reconcile("root");
+  assert.deepEqual(settled, ["call:succeeded", "stopped:failed"], "a child the user stopped has ended");
+});
+
 for (const condition of ["current", "busy", "missing-owner", "missing-prompt", "later-prompt", "later-idle",
   "wrong-parent", "wrong-agent", "outcome-conflict", "idle-time-conflict"] as const) {
   test(`native idle history preserves the exact Job and writer boundary: ${condition}`, async () => {
@@ -346,7 +372,7 @@ test("saved Coordinator completion projects its captured evidence in native cont
       const originalMessages = [{ role: "user", content: [{ type: "text", text }] }];
       const event = { sessionID: "root", agent: "dog-operator", messages: structuredClone(originalMessages), system: [] as any[], tools: {} };
       await sessionHooks.get(hook)!(event);
-      assert.equal(event.messages.length, 2, hook);
+      assert.equal(event.messages.length, hook === "context" ? 2 : 3, hook);
       const result = (event.messages[1] as any).content[0].text as string;
       const projected = JSON.parse(result.slice(result.indexOf("\n", result.indexOf("\n") + 1) + 1));
       assert.ok(result.length < 10_000, `${hook}: generated 44,629-path snapshot must not be copied`);

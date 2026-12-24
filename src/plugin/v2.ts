@@ -11,11 +11,12 @@ import { nativeContractReadSnapshot } from "./native-contract-read.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { V010_RUNTIME_ASSET_VERSION } from "../asset-version.js";
-import { NativeBackgroundLifecycle } from "./native-background.js";
+import { continuesAfterRestart, NativeBackgroundLifecycle } from "./native-background.js";
 import { resolve } from "node:path";
 import { isSessionNotFoundError } from "@opencode/client";
-import { completionReportModelMessages } from "./receipt-presentation.js";
-import { modelLiveState } from "./model-live-state.js";
+import { ColdResume } from "./cold-resume.js";
+import { reportsEveryIdle, waitForChildren } from "./child-wait.js";
+import { modelLiveState, replayLiveState } from "./model-live-state.js";
 import { serializeOperatorStatus } from "./operator-status-output.js";
 import { runtimeAssets as reviewerAssets } from "../runtime-assets-v010.js";
 import { MISSION_RESULT_HOLD_POLICY, MISSION_REFLECTION_WORKFLOW, LEGACY_MISSION_REFLECTION_WORKFLOW } from "../runtime-mission-assets.js";
@@ -90,7 +91,8 @@ export interface OpenCodeV2Context {
     interrupt(input: JsonObject): Promise<unknown>;
     switchAgent(input: JsonObject): Promise<unknown>;
     switchModel(input: JsonObject): Promise<unknown>;
-    hook(name: "prompt" | "context" | "compaction" | "retry", callback: (event: JsonObject) => Promise<void> | void): Promise<Registration>;
+    compact?(input: { sessionID: string }): Promise<unknown>;
+    hook(name: "prompt" | "context" | "compaction" | "retry" | "experimental.step" | "experimental.idle", callback: (event: JsonObject) => Promise<void> | void): Promise<Registration>;
   };
   readonly message?: { list(input: JsonObject): Promise<unknown> };
   readonly storage?: {
@@ -325,7 +327,8 @@ function legacyClient(context: OpenCodeV2Context): JsonObject {
         for await (const event of context.session.log({ sessionID: id, follow: false })) {
           const data = record(event.data) ? event.data : {};
           if (event.type === "session.inbox.delivered" && data.inboxID === request.promptID) delivered = true;
-          if (delivered && ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(event.type))) {
+          if (delivered && ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(event.type)) &&
+              !continuesAfterRestart(event)) {
             terminal = String(event.type).replace("session.execution.", ""); break;
           }
         }
@@ -697,7 +700,44 @@ async function syncReviewerCorrectionPermissionsOnce(context: OpenCodeV2Context,
 }
 
 async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks, background: NativeBackgroundLifecycle,
-  liveState: Map<string, unknown>): Promise<void> {
+  liveState: Map<string, unknown>, closed: () => boolean = () => false): Promise<ColdResume> {
+  /** Policy text of each session's last request; its next compaction must open with the same bytes. */
+  const policy = new Map<string, string[]>();
+  const everyIdle = new Map<string, boolean>();
+  const cold = new ColdResume({ history: sessionID => context.session.context({ sessionID }), storage: context.storage,
+    ...(context.session.compact ? { compact: (sessionID: string) => context.session.compact!({ sessionID }) } : {}),
+    eligible: async sessionID => {
+      const info = await context.session.get({ sessionID });
+      return record(info) && canonicalAgent(V010_RUNTIME_PROFILE, string(info.agent)) !== undefined;
+    },
+    prefix: `${context.app?.version ?? "unknown"} ${V010_RUNTIME_ASSET_VERSION}` });
+  /** Offer each role its own tools. A compaction offers the same ones: a provider caches them in front of everything else. */
+  const offerTools = async (event: JsonObject): Promise<string | undefined> => {
+    if (!record(event.tools)) return undefined;
+    const correcting = correctionAgent(event.agent) && !!await hooks.reviewerCorrectionScope?.(String(event.sessionID));
+    const logicalRole = canonicalAgent(V010_RUNTIME_PROFILE, String(event.agent));
+    const role = logicalRole ? (agentToolRegistry.roles as Record<string, { tool_families: Record<string, string[]>;
+      correction_tool_families?: Record<string, string[]>; native_tool_families?: Record<string, string[]>;
+      correction_native_tool_families?: Record<string, string[]> }>)[logicalRole] : undefined;
+    const families = role ? [...Object.values(role.tool_families), ...(correcting ? Object.values(role.correction_tool_families ?? {}) : [])] : [];
+    const allowed = role ? [...new Set(families.flat())] : undefined;
+    const nativeFamilies = role ? [...Object.values(role.native_tool_families ?? {}),
+      ...(correcting ? Object.values(role.correction_native_tool_families ?? {}) : [])] : [];
+    const allowedNativeTools = new Set(nativeFamilies.flat());
+    for (const key of Object.keys(event.tools)) {
+      if ((event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) && !correcting &&
+           ["edit", "write", "patch"].includes(key)) { delete event.tools[key]; continue; }
+      if (key.startsWith("fh_") && !allowedNativeTools.has(key)) { delete event.tools[key]; continue; }
+      if (!key.startsWith("sortie_")) continue;
+      if (!allowed || !key.startsWith("sortie_v010_") || !allowed.includes(key.slice("sortie_v010_".length))) delete event.tools[key];
+    }
+    if (event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) {
+      const tools = reviewerModelToolOrder(event.tools);
+      event.tools = tools;
+      return `Native tools actually available in this request: ${Object.keys(tools).sort().join(", ")}. Use these tools directly; do not infer missing tools or ask the root to transcribe source.`;
+    }
+    return undefined;
+  };
   const grip = new MissionGripController(context.location.directory, id => context.session.get({ sessionID: id }),
     id => legacyMessages(context, id), id => recentLegacyMessages(context, id));
   const explicitlySelectedChildren = new Set<string>();
@@ -1040,6 +1080,10 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
     // the terminal observer below is accounting-only, not a display transport.
     await background.resume(String(event.sessionID ?? ""));
     await background.reconcile(String(event.sessionID ?? ""));
+    const shortened = Array.isArray(event.messages) ? await cold.retried(String(event.sessionID ?? "")).catch(() => undefined) : undefined;
+    if (shortened) event.messages = [{ role: "user", content: [{ type: "text", text: shortened }], metadata: { "sortie-dogs/checkpoint": "request-only" } }];
+    const idle = reportsEveryIdle(event.tools);
+    if (idle !== undefined) everyIdle.set(String(event.sessionID ?? ""), idle);
     if (Array.isArray(event.messages)) event.messages = await background.project(String(event.sessionID ?? ""), event.messages);
     const output = { system: [] as string[] };
     const heldDirection = await grip.pending(String(event.sessionID ?? ""));
@@ -1054,30 +1098,8 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
     const deferred = await reconcileCorrectionPermissions(String(event.sessionID), true);
     if (deferred.length) output.system.push(`Reviewer correction recovery is deferred: ${JSON.stringify(deferred)}. ` +
       "Its registration and original identity remain available for retry. Continue using Operator recovery controls; do not infer correction success or reset the Mission.");
-    if (record(event.tools)) {
-      const correcting = correctionAgent(event.agent) && !!await hooks.reviewerCorrectionScope?.(String(event.sessionID));
-      const logicalRole = canonicalAgent(V010_RUNTIME_PROFILE, String(event.agent));
-      const role = logicalRole ? (agentToolRegistry.roles as Record<string, { tool_families: Record<string, string[]>;
-        correction_tool_families?: Record<string, string[]>; native_tool_families?: Record<string, string[]>;
-        correction_native_tool_families?: Record<string, string[]> }>)[logicalRole] : undefined;
-      const families = role ? [...Object.values(role.tool_families), ...(correcting ? Object.values(role.correction_tool_families ?? {}) : [])] : [];
-      const allowed = role ? [...new Set(families.flat())] : undefined;
-      const nativeFamilies = role ? [...Object.values(role.native_tool_families ?? {}),
-        ...(correcting ? Object.values(role.correction_native_tool_families ?? {}) : [])] : [];
-      const allowedNativeTools = new Set(nativeFamilies.flat());
-      for (const key of Object.keys(event.tools)) {
-        if ((event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) && !correcting &&
-             ["edit", "write", "patch"].includes(key)) { delete event.tools[key]; continue; }
-        if (key.startsWith("fh_") && !allowedNativeTools.has(key)) { delete event.tools[key]; continue; }
-        if (!key.startsWith("sortie_")) continue;
-        if (!allowed || !key.startsWith("sortie_v010_") || !allowed.includes(key.slice("sortie_v010_".length))) delete event.tools[key];
-      }
-      if (event.agent === "dog-reviewer-v010" || correctionAgent(event.agent)) {
-        const tools = reviewerModelToolOrder(event.tools);
-        event.tools = tools;
-        output.system.push(`Native tools actually available in this request: ${Object.keys(tools).sort().join(", ")}. Use these tools directly; do not infer missing tools or ask the root to transcribe source.`);
-      }
-    }
+    const offered = await offerTools(event);
+    if (offered) output.system.push(offered);
     const id = String(event.sessionID ?? "");
     const previous = liveState.get(id) ?? await context.storage?.get(liveStateKey(id)).catch(() => {
       console.warn("[sortie-dogs-v010] Live-state projection restore unavailable; rebuilding current host state");
@@ -1090,26 +1112,53 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
         console.warn("[sortie-dogs-v010] Live-state projection persistence unavailable; current instance retains continuity");
       });
     }
+    policy.set(id, projection.system);
     if (Array.isArray(event.system)) event.system.push(...projection.system.map(text => ({ type: "text", text })));
     if (projection.messages) event.messages = projection.messages;
   });
+  // A summary request that repeats the last request byte for byte reads it from the provider's cache; any earlier
+  // difference pays for the whole conversation again. Everything this compaction adds therefore goes at the end.
   if (hooks["experimental.session.compacting"]) await context.session.hook("compaction", async event => {
+    const id = String(event.sessionID ?? "");
     reconcileOperatorContext(event);
-    if (Array.isArray(event.messages)) event.messages = completionReportModelMessages(event.messages);
-    await background.reconcile(String(event.sessionID ?? ""));
-    if (Array.isArray(event.messages)) event.messages = await background.project(String(event.sessionID ?? ""), event.messages);
-    // V2 compaction builds its own tool snapshot and does not run the normal
-    // context hook's agent-specific Sortie filter. Summary calls cannot run
-    // local tools, so do not expose Sortie schemas to the compaction provider.
-    if (record(event.tools)) for (const name of Object.keys(event.tools)) {
-      if (name.startsWith("sortie_")) delete event.tools[name];
-    }
+    await background.reconcile(id);
+    if (Array.isArray(event.messages)) event.messages = replayLiveState(await background.project(id, event.messages),
+      liveState.get(id) ?? await context.storage?.get(liveStateKey(id)).catch(() => undefined));
+    await offerTools(event);
+    if (Array.isArray(event.system)) event.system.push(...(policy.get(id) ?? []).map(text => ({ type: "text", text })));
     const output = { context: [] as string[] };
-    await hooks["experimental.session.compacting"]!({ sessionID: String(event.sessionID ?? "") }, output);
-    const reconciliation = background.reconciliationNotice(String(event.sessionID ?? ""));
+    await hooks["experimental.session.compacting"]!({ sessionID: id }, output);
+    const reconciliation = background.reconciliationNotice(id);
     if (reconciliation) (output.context ??= []).push(reconciliation);
-    if (Array.isArray(event.system)) event.system.push(...output.context.map(text => ({ type: "text", text })));
+    const summary = await cold.summary(id, output.context).catch(() => undefined);
+    if (summary) { event.result = { summary }; return; }
+    if (!canonicalAgent(V010_RUNTIME_PROFILE, String(event.agent)) && !output.context.length) return;
+    const notes = ["Notes from Sortie-Dogs for the summary below, not a new request. Tools stay listed but cannot run now. " +
+      "Leave an already delivered return report card out of the summary; it stays saved in its tool result.", ...output.context];
+    if (Array.isArray(event.messages)) event.messages.push({ role: "user", metadata: { "sortie-dogs/compaction": "request-only" },
+      content: [{ type: "text", text: notes.join("\n\n") }] });
   });
+  try {
+    await context.session.hook("experimental.step", async event => {
+      await cold.beforeStep(String(event.sessionID ?? "")).catch(error => {
+        console.warn("[sortie-dogs-v010] Checkpoint before resuming unavailable; the full conversation is kept", error instanceof Error ? error.message : "unknown");
+      });
+    });
+    const active = owningServiceSessionActive(), inbox = owningServiceSessionInbox();
+    await context.session.hook("experimental.idle", async event => {
+      const id = String(event.sessionID ?? "");
+      if (everyIdle.get(id) !== true) return;
+      const info = await context.session.get({ sessionID: id }).catch(() => undefined);
+      if (!record(info) || info.agent !== "dogs-coordinator" || typeof info.parentID !== "string") return;
+      await waitForChildren(event, { closed,
+        inbox: sessionID => context.session.inbox ? context.session.inbox.list({ sessionID }) : inbox(sessionID),
+        active: () => context.session.active ? context.session.active() : active() })
+        .catch(error => console.warn("[sortie-dogs-v010] Waiting for children unavailable", error instanceof Error ? error.message : "unknown"));
+    });
+  } catch (error) {
+    // Hosts without these hooks resume and report as before.
+    console.warn("[sortie-dogs-v010] Step hooks unavailable", error instanceof Error ? error.message : "unknown");
+  }
   await context.permission.hook("evaluate", async event => {
     const alias = event.action === "subagent" && array(event.resources).some(correctionAgent);
     let original = alias ? await originalReviewerPermission(context, String(event.sessionID)) : undefined;
@@ -1121,6 +1170,7 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
     const effects = [nativeEffect, original, output.status];
     event.effect = effects.includes("deny") ? "deny" : effects.includes("ask") ? "ask" : "allow";
   });
+  return cold;
 }
 
 export function createSortieDogsV2Plugin(legacyFactory: OpenCodePlugin = SortieDogsV010Plugin): OpenCodeV2Plugin {
@@ -1164,7 +1214,8 @@ export function createSortieDogsV2Plugin(legacyFactory: OpenCodePlugin = SortieD
             await context.permission.assert!({ sessionID: request.sessionID, ...(request.agent ? { agent: request.agent } : {}),
               action: "shell", resources: [request.command], save: [request.command] });
           } } : {}) }, context.options ?? {});
-        await registerV2Hooks(context, hooks, background, liveState);
+        const controller = new AbortController();
+        const cold = await registerV2Hooks(context, hooks, background, liveState, () => controller.signal.aborted);
         // Recreate exact durable correction profiles at plugin setup, before resumed native Steps
         // resolve their agent/tool snapshots. Storage.scan is part of Plugin 2.0.18's public domain.
         if (context.storage?.scan) {
@@ -1183,7 +1234,6 @@ export function createSortieDogsV2Plugin(legacyFactory: OpenCodePlugin = SortieD
           } while (after);
         }
         const finalize = createV2ReturnReportFinalizer(context, hooks);
-        const controller = new AbortController();
         const eventOperations = new Map<string, Promise<void>>();
         const handleEvent = async (event: JsonObject): Promise<void> => {
           const data = record(event.data) ? event.data : {};
@@ -1204,6 +1254,7 @@ export function createSortieDogsV2Plugin(legacyFactory: OpenCodePlugin = SortieD
               await context.storage?.remove?.(childSelectionKey(id));
               liveState.delete(id);
               await context.storage?.remove?.(liveStateKey(id));
+              await cold.forget(id);
               // This native event is definite deletion, unlike a transient session.get failure.
               await disposeCorrectionPermissions(context, id);
             }

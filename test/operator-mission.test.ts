@@ -1113,9 +1113,10 @@ test("compaction model views retain captured mission evidence references without
   } as never;
   const cleanup = await createSortieDogsV2Plugin(SortieDogsV010Plugin).setup(v2);
   try {
-    const event = { sessionID: "root", agent: "dog-operator", messages: [], system: [] as any[], tools: {} };
+    const event = { sessionID: "root", agent: "dog-operator", messages: [] as any[], system: [] as any[], tools: {} };
     await v2Hooks.get("compaction")!(event);
-    const text = event.system.find(item => item.text.startsWith("Durable registered operator checkpoint: "))?.text as string;
+    const text = event.messages.at(-1).content[0].text as string;
+    assert.match(text, /Durable registered operator checkpoint: /);
     assert.ok(text && text.length < JSON.stringify(raw).length / 10, "the public V2 compaction hook receives the compact checkpoint");
     assert.match(text, /proof-1/);
     assert.doesNotMatch(text, /generated\/protected\/0\//);
