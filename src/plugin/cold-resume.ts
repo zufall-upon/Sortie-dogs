@@ -45,6 +45,14 @@ export function mustRewrite(history: unknown, prefixChanged: boolean, now = Date
   return promptTokens(last) - (kept ? promptTokens(kept) : 0) >= LONG_CONTEXT;
 }
 
+/** What continuing in this conversation costs per step, for an author about to choose between its own session and a Worker. */
+export function conversationSize(history: unknown): { tokens: number; note: string } | undefined {
+  const messages = list(history), index = messages.map(message => message.type === "compaction" && message.status === "completed").lastIndexOf(true);
+  const last = answers(messages.slice(index + 1)).at(-1), tokens = last ? promptTokens(last) : 0;
+  return tokens < LONG_CONTEXT ? undefined : { tokens, note: `Every further step in this conversation reads its ${Math.round(tokens / 1000)}K tokens again. ` +
+    "The agent in task starts from the saved request alone. Choose whichever finishes the remaining work with less." };
+}
+
 const clip = (text: string, limit: number) => text.length <= limit ? text
   : `${text.slice(0, Math.ceil(limit * .7))}\n[… ${text.length - limit} characters left out …]\n${text.slice(-Math.floor(limit * .3))}`;
 const line = (value: unknown, limit: number) => {

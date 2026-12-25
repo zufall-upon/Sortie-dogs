@@ -187,6 +187,13 @@ export function planWorkQuantity(mission: Pick<OperatorMission, "id" | "requirem
       existing.observation.invalidated = true;
     }
   }
+  // Work reopened by a change is finished again by the plan that covers the same files, whatever that plan calls its scope.
+  for (const entry of state.items) {
+    if (generated.has(entry.id) || entry.removed || !entry.observation.invalidated || !["artifact", "implementation"].includes(entry.kind)) continue;
+    const covering = [...generated.values()].filter(work => ["artifact", "implementation"].includes(work.kind) &&
+      work.paths.some(path => entry.paths.some(binding => pathsOverlap(path, binding))));
+    if (covering.length) entry.units = unique(covering.flatMap(work => work.units));
+  }
   // A concrete allocation replaces, rather than adds to, its unallocated estimate.
   for (const entry of state.items) if (entry.kind === "requirement" && entry.id.startsWith("requirement:") && entry.requirementIDs.every(id => covered.has(id))) entry.removed = true;
   for (const entry of state.items.filter(entry => entry.id.startsWith("scope-addition:"))) {

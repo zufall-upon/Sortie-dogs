@@ -1230,8 +1230,12 @@ process.exit(existsSync('.git/sortie-dogs/join-release') ? ${reviewJoin === "fai
         if (delegated) agents.first!.parentID = "root";
         await prompt("root", "Create the earlier root-owned result");
         const previous = await tool("root", "start_mission", { requirements: ["Create the earlier result"] });
+        assert.equal(previous.conversation, undefined, "a short conversation needs no size");
+        if (delegated) history.root!.push({ id: "msg_long", type: "assistant", agent: agents.root!.agent, content: [],
+          time: { created: Date.now(), completed: Date.now() }, tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 230_000, write: 0 } } });
         const first = await tool("root", "plan_units", { executor: delegated ? "worker" : "self", units: [{ title: "First", objective: "Write the first result",
           read: ["check.mjs"], write: ["result.txt"], validation: ["node check.mjs ready"] }] });
+        if (delegated) assert.equal(first.conversation?.tokens, 230_005);
         let workerCall: Awaited<ReturnType<typeof before>> | undefined;
         const actor = delegated ? "first" : "root";
         if (delegated) {

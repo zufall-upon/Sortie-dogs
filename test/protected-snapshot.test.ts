@@ -228,6 +228,34 @@ test("external source/candidate inventory reuse never survives a refresh", async
   assert.notDeepEqual(await refreshProtectedSnapshot(root, pinned.binding), after);
 })));
 
+test("working files in the system's temporary directory are not the accepted result", async t => fixture(async root => fixture(async system => {
+  const saved = process.env.TMPDIR, key = process.platform === "win32" ? "TEMP" : "TMPDIR", temp = process.env[key];
+  process.env[key] = system;
+  t.after(() => { if (temp === undefined) delete process.env[key]; else process.env[key] = temp; if (saved !== undefined) process.env.TMPDIR = saved; });
+  const work = join(system, "checks"), script = join(work, "check.mjs"), result = join(root, "result.txt");
+  await mkdir(join(work, "target"), { recursive: true });
+  await writeFile(script, "process.exit(0)"); await writeFile(join(work, "target/cache.bin"), "built by the check"); await writeFile(result, "ready");
+  const same = async (pinned: Awaited<ReturnType<typeof validationPin>>) =>
+    assert.deepEqual(await refreshProtectedSnapshot(root, pinned.binding), { source: pinned.source, candidate: pinned.candidate });
+  const changed = async (pinned: Awaited<ReturnType<typeof validationPin>>) =>
+    assert.notEqual((await refreshProtectedSnapshot(root, pinned.binding))?.candidate, pinned.candidate);
+
+  const pinned = await validationPin(root, [], ["result.txt", `${work}/**`], [`node ${script}`]);
+  await rm(join(work, "target"), { recursive: true }); await writeFile(join(work, "someone-else.json"), "{}");
+  await same(pinned);
+  await writeFile(result, "edited after the check"); await changed(pinned);
+  await writeFile(result, "ready"); await same(pinned);
+
+  // The same directory still counts when it is what was asked for, an exact file, or a checkout.
+  const only = await validationPin(root, [], [`${work}/**`], ["node check.mjs"]);
+  await writeFile(join(work, "asset.txt"), "new"); await changed(only);
+  const exact = await validationPin(root, [], ["result.txt", join(work, "report.json")], ["node check.mjs"]);
+  await writeFile(join(work, "report.json"), "{}"); await changed(exact);
+  await exec("git", ["init", "--quiet"], { cwd: work });
+  const checkout = await validationPin(root, [], ["result.txt", `${work}/**`], ["node check.mjs"]);
+  await writeFile(join(work, "source.ts"), "edited"); await changed(checkout);
+})));
+
 test("new whole-project candidate proof ignores host bookkeeping but pins real and explicitly declared outputs", async () => fixture(async root => {
   await exec("git", ["init", "--quiet"], { cwd: root });
   await mkdir(join(root, ".sortie-dogs-v010/operators"), { recursive: true });

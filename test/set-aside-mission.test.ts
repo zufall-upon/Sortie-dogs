@@ -158,3 +158,20 @@ test("a message to the Coordinator of a kept Mission says how to continue it", a
   const back = await f.tool("start_mission", { mission_id: first.mission_id });
   assert.equal(back.task.task_id, "coordinator", "the same Coordinator continues");
 }));
+
+test("cleaning up a check's temporary files does not repeat the check, and the report names the request", async t => fixture(async f => {
+  const key = process.platform === "win32" ? "TEMP" : "TMPDIR", saved = process.env[key], system = join(f.directory, "../", `set-aside-temp-${process.pid}`);
+  process.env[key] = resolve(system);
+  t.after(async () => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; await rm(system, { recursive: true, force: true }); });
+  const work = resolve(system, "checks");
+  await mkdir(join(work, "target"), { recursive: true }); await writeFile(join(work, "target/cache.bin"), "built");
+  await f.chat("root", "Show the current data");
+  const started = await f.tool("start_mission", { requirements: FIRST, unit: { ...unit("first"), write: ["first.txt", `${work}/**`] } });
+  await f.work(started.task, "first"); await f.finish("first");
+  await f.tool("review_mission", { risk_tags: [] });
+  await rm(join(work, "target"), { recursive: true });
+  const done = await f.tool("complete_mission");
+  assert.equal(done.status, "succeeded", JSON.stringify(done));
+  assert.match(done.return_report, /Show the current data/u);
+  assert.doesNotMatch(done.return_report, /Write first/u);
+}));

@@ -14,7 +14,7 @@ import { V010_RUNTIME_ASSET_VERSION } from "../asset-version.js";
 import { continuesAfterRestart, NativeBackgroundLifecycle } from "./native-background.js";
 import { resolve } from "node:path";
 import { isSessionNotFoundError } from "@opencode/client";
-import { ColdResume } from "./cold-resume.js";
+import { ColdResume, conversationSize } from "./cold-resume.js";
 import { reportsEveryIdle, waitForChildren } from "./child-wait.js";
 import { modelLiveState, replayLiveState } from "./model-live-state.js";
 import { serializeOperatorStatus } from "./operator-status-output.js";
@@ -881,6 +881,15 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
             sessionID: String(execution.sessionID ?? ""), ...(typeof execution.id === "string" ? { callID: execution.id } : {}), ...(typeof execution.agent === "string" ? { agent: execution.agent } : {}),
             ...(execution.signal instanceof AbortSignal ? { signal: execution.signal } : {}) }); }
           finally { deferred = await reconcileCorrectionPermissions(String(execution.sessionID ?? ""), name === "sortie_v010_operator_status"); }
+          if (name === "sortie_v010_start_mission" || name === "sortie_v010_plan_units") {
+            try {
+              const packet: unknown = JSON.parse(content);
+              const size = record(packet) && record(packet.task)
+                ? conversationSize(await context.session.context({ sessionID: String(execution.sessionID) })) : undefined;
+              if (size) return { content: JSON.stringify({ ...packet as JsonObject, conversation: size }) };
+            } catch { /* The size is only information; the finished call stands without it. */ }
+            return { content };
+          }
           if (name !== "sortie_v010_operator_status") return { content };
           const status: unknown = JSON.parse(content);
           const waits = record(status) ? providerWaits(workRootForActor(context.location.directory, String(execution.sessionID)) ?? String(execution.sessionID)) : [];

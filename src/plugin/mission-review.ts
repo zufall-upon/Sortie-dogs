@@ -16,7 +16,7 @@ import { normalizeManifestScope } from "../core/path.js";
 import { declaredArtifacts } from "./declared-artifacts.js";
 import { canonicalDeclaredValidationMembers, canonicalObservedValidationMembers, normalizeCommand } from "./gate.js";
 import { isDockerContainerID, isDockerWorkspacePath } from "./docker-validation.js";
-import { currentSnapshotProtection, isRuntimeControlPath, refreshProtectedSnapshot, snapshotControlExclusion, snapshotScratchExclusion, validationInputSnapshot } from "./protected-snapshot.js";
+import { currentSnapshotProtection, isRuntimeControlPath, refreshProtectedSnapshot, snapshotControlExclusion, snapshotScratchExclusion, temporaryOutputs, validationInputSnapshot } from "./protected-snapshot.js";
 import type { DirectHandoffValidationCheck, ReviewerCorrectionCheck } from "./runtime-bridge.js";
 import { hasNestedGitAlternates, isLocallyControlledNestedGitdir, isWritableNestedGitdir, pinnedGitArguments, sanitizedNestedGitError, trustedNestedGitdir, trustedSubmoduleGitdir } from "./git-submodule-safety.js";
 
@@ -939,7 +939,9 @@ export async function missionReviewSource(directory: string, run: OperatorState,
     truncatedEvidence, truncatedSource: [], uninspectedHistoricalFiles: [] };
   // The shared dependency environment is local tooling, never reviewed or pinned source.
   const external: string[] = [], local: string[] = [];
+  const temporary = await temporaryOutputs(directory, manifest, [...directories]);
   for (const path of writes) {
+    if (temporary.has(resolve(directory, path))) continue;
     const scoped = relative(directory, resolve(directory, path)).replaceAll("\\", "/");
     if (scoped === ".." || scoped.startsWith("../") || isAbsolute(scoped)) external.push(resolve(path));
     else local.push(scoped || ".");

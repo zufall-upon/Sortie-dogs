@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CACHE_LIFETIME, checkpoint, ColdResume, estimateTokens, mustRewrite } from "../dist/plugin/cold-resume.js";
+import { CACHE_LIFETIME, checkpoint, ColdResume, conversationSize, estimateTokens, mustRewrite } from "../dist/plugin/cold-resume.js";
 import { reportsEveryIdle, waitForChildren } from "../dist/plugin/child-wait.js";
 
 const HOUR = CACHE_LIFETIME;
@@ -15,6 +15,16 @@ test("only a long conversation the provider has forgotten is worth a checkpoint"
   assert.equal(mustRewrite(history(300_000, 60_000), true, now), true, "a new host or plugin release changes the text in front");
   assert.equal(mustRewrite(history(40_000, 5 * HOUR), true, now), false, "short enough to send again");
   assert.equal(mustRewrite([user("first request")], true, now), false);
+});
+
+test("a long conversation states its size where its author chooses who does the work", () => {
+  assert.equal(conversationSize([user("do it"), assistant("a", 1, 40_000)]), undefined);
+  assert.equal(conversationSize(undefined), undefined);
+  const size = conversationSize([user("do it"), assistant("a", 1, 231_000)])!;
+  assert.equal(size.tokens, 231_105);
+  assert.match(size.note, /231K tokens/u);
+  assert.equal(conversationSize([assistant("a", 1, 231_000), { type: "compaction", status: "completed", summary: "s" }, assistant("b", 2, 30_000)]), undefined,
+    "a compacted conversation is short again");
 });
 
 test("a checkpoint keeps every request that fits, recent work and the current state, without command output", () => {
