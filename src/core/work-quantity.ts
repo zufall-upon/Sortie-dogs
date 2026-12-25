@@ -413,9 +413,8 @@ export function syncWorkQuantity(state: WorkQuantityState, mission: Partial<Oper
       entry.observation.settled = "existing-root-review-acceptance"; entry.observation.invalidated = false;
     }
   }
-  if (newFinding) for (const entry of state.items.filter(entry => ["artifact", "implementation", "validation"].includes(entry.kind))) {
-    entry.observation.invalidated = true; entry.observation.passed = false;
-  }
+  // A finding reopens the review. Finished work stays finished until its correction changes it: a correction names
+  // only what it touches, so anything else reopened here would never be settled again.
   return summarize(state);
 }
 export function projectWorkQuantity(state: WorkQuantityState, completed = false, cancelled = false): WorkQuantityProgress {
