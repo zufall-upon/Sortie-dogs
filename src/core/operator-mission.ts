@@ -259,6 +259,8 @@ export interface OperatorMission {
   };
   callID: string | null;
   dispatchOpen: boolean;
+  /** When the current Coordinator Task was sent; absent in Missions saved by earlier versions. */
+  dispatchedAt?: number;
   runID: string | null;
   /** Git HEAD before this mission's first implementation unit, retained across replans and commits. */
   reviewBaseline?: string;
@@ -1057,7 +1059,7 @@ export class OperatorMissionRuntime {
               : "use the exact Coordinator task returned by operator_status in this mission's project_root";
         throw new Error(`mission-dispatch-not-authorized: ${reason}`);
       }
-      state.phase = "running"; state.callID = callID; state.dispatchOpen = true; state.submission = null;
+      state.phase = "running"; state.callID = callID; state.dispatchOpen = true; state.dispatchedAt = Date.now(); state.submission = null;
     });
   }
   /** Reopen only the exact dispatch whose native Task has a terminal record after a server restart. */

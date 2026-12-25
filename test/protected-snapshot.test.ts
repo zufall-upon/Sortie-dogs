@@ -412,6 +412,23 @@ test("actual executable symlink retarget and shebang interpreter changes invalid
   assert.equal(await refreshProtectedSnapshot(root, pinned.binding), undefined);
 })));
 
+test("a restarted host with another PATH keeps a passed check while the same tools run it, and says why otherwise", async () => fixture(async root => fixture(async tools => {
+  const bin = join(tools, "bin"), other = join(tools, "other");
+  await mkdir(bin); await mkdir(other);
+  await executable(join(bin, "checker"), "#!/bin/sh\nexit 0\n"); await writeFile(join(root, "result.txt"), "ready");
+  const previous = process.env.PATH; process.env.PATH = bin + delimiter + previous;
+  try {
+    const pinned = await validationPin(root, [], ["result.txt"], ["checker result.txt"]), reasons: string[] = [];
+    const now = () => refreshProtectedSnapshot(root, pinned.binding, reason => reasons.push(reason));
+    process.env.PATH = [other, bin, previous, join(tools, "added")].join(delimiter);
+    assert.deepEqual(await now(), { source: pinned.source, candidate: pinned.candidate });
+    assert.deepEqual(reasons, []);
+    await executable(join(other, "checker"), "#!/bin/sh\nexit 1\n");
+    assert.equal(await now(), undefined, "another tool of that name now comes first");
+    assert.deepEqual(reasons, ["validation-toolchain-changed"]);
+  } finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
+})));
+
 test("temporary PATH assignment pins the actual next command and compiler wrappers retain their selected compiler", async () => fixture(async root => fixture(async tools => {
   const a = join(tools, "a"), b = join(tools, "b"); await mkdir(a); await mkdir(b);
   const executableName = (name: string) => process.platform === "win32" ? `${name}.exe` : name;

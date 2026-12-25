@@ -289,7 +289,7 @@ export async function currentSnapshotProtection(projectRoot: string, manifest: P
   return snapshotProtection(projectRoot, manifest, directory, false, options.filesystemOnlyAlternateRoots ?? false);
 }
 
-type SnapshotUnavailable = "manifest-unreadable" | "manifest-hash-mismatch" | "validation-contract-changed" |
+export type SnapshotUnavailable = "manifest-unreadable" | "manifest-hash-mismatch" | "validation-contract-changed" |
   "validation-environment-changed" | "validation-toolchain-changed" | "source-or-candidate-unavailable";
 type ReportUnavailable = (reason: SnapshotUnavailable) => void;
 
@@ -302,11 +302,14 @@ async function snapshotManifest(projectRoot: string, binding: Binding, report?: 
     const currentEnvironment: Record<string, unknown> = environment(manifest);
     // Compare the saved environment recipe only. Old proof cannot gain new cache exclusions
     // or lose validity merely because new captures bind additional environment variables.
-    const boundEnvironment = Object.fromEntries(Object.keys(binding.freshness.environment).map(key => [key, currentEnvironment[key]]));
+    // PATH only selects tools. Where the selected ones are recorded below, compare those: a restarted host often
+    // starts with other entries, which changes neither the tools nor the files a check has passed with.
+    const compared = Object.entries(binding.freshness.environment).filter(([key]) => key !== "PATH" || !binding.freshness!.toolchain);
+    const boundEnvironment = Object.fromEntries(compared.map(([key]) => [key, currentEnvironment[key]]));
     if (![validationContractHash(manifest), legacyValidationContractHash(manifest)].includes(binding.freshness.contract_hash)) {
       report?.("validation-contract-changed"); return undefined;
     }
-    if (goalFingerprint(boundEnvironment) !== goalFingerprint(binding.freshness.environment)) {
+    if (goalFingerprint(boundEnvironment) !== goalFingerprint(Object.fromEntries(compared))) {
       report?.("validation-environment-changed"); return undefined;
     }
     const toolchain = binding.freshness.toolchain;

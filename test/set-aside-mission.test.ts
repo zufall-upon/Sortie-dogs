@@ -25,7 +25,7 @@ async function fixture(run: (f: any) => Promise<void>) {
     const create = () => SortieDogsV010Plugin({ directory, returnReportTransport: "tool-result", client: { session: {
       get: async ({ path }: any) => ({ data: { id: path.id, ...agents[path.id] } }),
       children: async ({ path }: any) => ({ data: Object.entries(agents).filter(([, info]) => info.parentID === path.id).map(([id, info]) => ({ id, ...info })) }),
-      messages: async () => ({ data: [] }), active: async () => ({ data: f.active }), abort: async () => { throw Error("separate work must not stop anything"); },
+      messages: async () => ({ data: [] }), reviewMessages: async ({ path }: any) => ({ data: f.saved?.[path.id] ?? [] }), active: async () => ({ data: f.active }), abort: async () => { throw Error("separate work must not stop anything"); },
     } } } as never);
     let hooks = await create(), turn = 0;
     const tool = async (name: string, args: any = {}, id = "root") => JSON.parse(await hooks.tool![`sortie_v010_${name}`]!.execute(args, { sessionID: id }));
@@ -174,4 +174,29 @@ test("cleaning up a check's temporary files does not repeat the check, and the r
   assert.equal(done.status, "succeeded", JSON.stringify(done));
   assert.match(done.return_report, /Show the current data/u);
   assert.doesNotMatch(done.return_report, /Write first/u);
+}));
+
+test("an acceptance that cannot compare a check says why", async t => fixture(async f => {
+  const saved = process.env.NODE_ENV;
+  t.after(() => { if (saved === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = saved; });
+  await f.chat("root", "Show the current data");
+  const started = await f.tool("start_mission", { requirements: FIRST, unit: unit("first") });
+  await f.work(started.task, "first"); await f.finish("first");
+  await f.tool("review_mission", { risk_tags: [] });
+  process.env.NODE_ENV = "changed-after-the-check";
+  const [blocker] = (await f.tool("complete_mission")).completion.blockers;
+  assert.equal(blocker.cause, "validation-environment-changed");
+  assert.match(blocker.next_action, /Run that check once more/u);
+}));
+
+test("a Worker that ended is found after its launch left the active conversation", async () => fixture(async f => {
+  await f.chat("root", "Show the current data");
+  const started = await f.tool("start_mission", { requirements: FIRST, unit: unit("first") });
+  await f.work(started.task, "first");
+  // The conversation was replaced by a checkpoint and the completion was not observed; the host still keeps every message.
+  f.agents.first.outcome = "succeeded";
+  assert.equal((await f.tool("operator_status")).execution_summary.running_units.length, 1, "no record, no conclusion");
+  f.saved = { root: [{ info: { role: "assistant", sessionID: "root" }, parts: [{ type: "tool", tool: "task", callID: "first-call",
+    state: { status: "completed", input: started.task, output: "Done.", time: { end: Date.now() } } }] }] };
+  assert.equal((await f.tool("operator_status")).execution_summary.running_units.length, 0);
 }));
