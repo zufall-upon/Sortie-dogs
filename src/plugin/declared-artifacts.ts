@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileContent } from "./file-content.js";
 import { inspectAppExecLink, sameAppExecLink, type AppExecLinkIdentity } from "./windows-app-exec-link.js";
 
 const within = (root: string, path: string) => {
@@ -117,21 +117,13 @@ export async function declaredArtifacts(paths: readonly string[], previewLimit =
       return;
     }
     if (!metadata.isFile()) throw new Error("declared-artifact-not-file-or-directory");
-    const hash = createHash("sha256");
     const room = remaining;
-    let preview = Buffer.alloc(0);
-    let received = false;
-    try {
-      for await (const part of createReadStream(path)) {
-        received = true;
-        const bytes = Buffer.isBuffer(part) ? part : Buffer.from(part);
-        hash.update(bytes);
-        if (preview.length < room) preview = Buffer.concat([preview, bytes.subarray(0, room - preview.length)]);
-      }
+    let content: Awaited<ReturnType<typeof fileContent>>;
+    try { content = await fileContent(path, room);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       // A partial read is not an uninspected file. Validation never enables this option.
-      if (received || !["EACCES", "EPERM"].includes(code ?? "") || !(await options.reportUnreadableFile?.(path))) throw error;
+      if ((error as { partialRead?: boolean }).partialRead || !["EACCES", "EPERM"].includes(code ?? "") || !(await options.reportUnreadableFile?.(path))) throw error;
       entries.push([label, `unreadable-file:${metadata.mode}:${metadata.size}:${code}`, canonical]);
       unreadableFiles.push(label);
       const notice = Buffer.from(`\n--- external file: ${label} ---\n[not inspected: permission denied; file bytes not fingerprinted]\n`);
@@ -140,9 +132,10 @@ export async function declaredArtifacts(paths: readonly string[], previewLimit =
       if (bounded.length < notice.length) truncated = true;
       return;
     }
-    entries.push([label, `file:${metadata.mode}`, hash.digest("hex")]);
+    entries.push([label, `file:${metadata.mode}`, content.hash]);
     if (previewLimit > 0) {
       if (room) {
+        const { preview } = content;
         const excerpt = `\n--- external file: ${label} ---\n${preview.includes(0) ? "[binary artifact: bytes fingerprinted]" : preview.toString("utf8")}`;
         const bounded = Buffer.from(excerpt).subarray(0, remaining);
         excerpts.push(bounded.toString("utf8"));

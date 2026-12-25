@@ -31,6 +31,7 @@ import { completedMissionReviewPrompts, initialMissionReviewPrompt, missionDeliv
    observedMissionValidation, observedMissionValidationSummary, missionReviewValidation, reviewerCorrectionValidation, reviewerCorrectionValidationFresh, directHandoffValidationChecks, validationCheckFresh, validationDirectoryMatches } from "./mission-review.js";
 import { missionLocations, missionLocationPacket } from "./mission-location.js";
 import { prepareValidationScratch } from "./validation-scratch.js";
+import { scopeReading } from "./protected-snapshot.js";
 import { SOURCE_REVIEW_RISK_TAGS } from "../core/consultation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { appendPurposeDecision, purposeDecisionSchema, purposeDecisionView, validatePurposeDecision } from "../core/mission-purpose.js";
@@ -3160,6 +3161,17 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         ? "Dispatch this Coordinator Task now with the supplied recommendation/context. Coordinator owns substantial implementation and can use plan_units executor=self or delegate remaining work when useful. Start useful work, not a route-selection investigation."
         : "Use the recommendation and already-known context: when a meaningful formal check and useful unit are already known, plan_units can dispatch its Worker directly. Otherwise dispatch this Coordinator Task now; it may implement here or delegate during actual work. Do not investigate merely to decide the route or discover a check for Operator planning.";
     }
+    /** Adds what the planned scope costs to read; only information beside the finished call. */
+    async function withScopeReading(session: string, result: string): Promise<string> {
+      try {
+        const packet: unknown = JSON.parse(result), root = await rootFor(session), run = root ? await operators.read(root) : undefined;
+        if (!root || !record(packet) || !run || (await missions.read(root))?.runID !== run.runID) return result;
+        const units = run.units.filter(item => ["pending", "running"].includes(item.status)).map(item => item.unit);
+        const note = units.length ? await scopeReading(input.directory, { read: units.flatMap(item => item.read), write: units.flatMap(item => item.write),
+          validation: units.flatMap(item => item.validation) }) : undefined;
+        return note ? JSON.stringify({ ...packet, file_reading: note }) : result;
+      } catch { return result; }
+    }
     tools[startMission] = { description: `Operator: save current requirements and recommend preferred_executor from the original instruction and already-known context, without a routing investigation. The host retains the original request verbatim. Clear bounded work normally suits Worker; coupled design, ambiguous requirements or cross-system integration normally suit Coordinator direct execution. Follow explicit user choices. When the user explicitly requires the same prior author, supply author_continuation with the exact short user quote and actual work directory; include reviewer_quote for an explicit same-Reviewer requirement. Never manually append an old session ID. Coordinator may revise this advisory recommendation during useful work, not a mandatory reassessment. With known unit facts and meaningful formal checks, include unit now (and execution for an operation): worker/default can dispatch its Worker directly; coordinator retains these facts for its own execution choice. Unknown checks are resolved during actual work, not an Operator preflight. Investigation/edit/check/requested commit stay with the chosen author before applicable Review. ${MISSION_GIT_SCOPE} intent=replace follows an actual user requirement change, retaining unchanged constraints and cumulative spend; for mission-source-reconciliation-required use the saved requirements when they reflect that change. intent=new is separate work in another location.`,
       args: { requirements: { ...stringList, minItems: 1, maxItems: 64, "x-sortie-optional": true,
           description: "Complete current requirements in the user's words. Omit only with mission_id." } as never,
@@ -5444,7 +5456,11 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
           if (agent.variant === undefined && agent.model === route.model) agent.variant = route.variant;
         }
       },
-      tool: tools,
+      tool: { ...tools, ...Object.fromEntries([startMission, planUnits].map(name => {
+        const definition = tools[name]!;
+        return [name, { ...definition, execute: async (...call: Parameters<typeof definition.execute>) =>
+          withScopeReading(call[1].sessionID, await definition.execute(...call)) }];
+      })) },
       "chat.message": async (chat, output) => {
         const actual = chat.agent ?? output.message.agent;
         const previous = canonicalAgent(profile, selected.get(chat.sessionID));

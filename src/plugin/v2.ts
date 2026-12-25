@@ -3,6 +3,7 @@ import type { OpenCodeHooks, OpenCodePlugin } from "./index.js";
 import { SortieDogsV010Plugin } from "./profiled.js";
 import { bindMissionProgress, missionProgressReader, publishMissionProgress } from "./mission-progress.js";
 import { NestedCalls } from "./nested-calls.js";
+import { currentReading } from "./file-content.js";
 import { clearProviderWait, providerWaitLabel, providerWaits, waitForProvider } from "./provider-waits.js";
 import { cachedWorkProgress, forgetWorkSession, retainWorkDirectory, workRootForActor } from "../core/work-quantity-observations.js";
 import { formatWorkQuantity } from "../core/work-quantity.js";
@@ -892,10 +893,12 @@ async function registerV2Hooks(context: OpenCodeV2Context, hooks: OpenCodeHooks,
           }
           if (name !== "sortie_v010_operator_status") return { content };
           const status: unknown = JSON.parse(content);
-          const waits = record(status) ? providerWaits(workRootForActor(context.location.directory, String(execution.sessionID)) ?? String(execution.sessionID)) : [];
+          const root = workRootForActor(context.location.directory, String(execution.sessionID)) ?? String(execution.sessionID);
+          const waits = record(status) ? providerWaits(root) : [], readings = currentReading(root);
           return { content: record(status) ? serializeOperatorStatus({ ...status,
             ...(waits.length ? { provider_waits: waits, provider_waits_note: "These sessions are not working: their model provider refused them. " +
               "A waiting one resumes by itself at resumes_at in the same context; do not dispatch a replacement. A stopped one needs its reason resolved first." } : {}),
+            ...(readings.length ? { file_reading: readings, file_reading_note: "A check is comparing the files in its declared scope. It is working, not stuck." } : {}),
             runtime: { ...loadedAdapter, host_version: context.app?.version ?? null,
               ...(deferred.length ? { reviewer_correction_recovery: deferred } : {}) } }) : content };
         } });

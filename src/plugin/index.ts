@@ -144,6 +144,7 @@ import type { RuntimeBridge, SerialDispatchSettlement } from "./runtime-bridge.j
 import { reviewerCorrectionValidationFresh } from "./mission-review.js";
 import { evidenceFromObservedExecution } from "../core/observed-goal-evidence.js";
 import { receiptBoundTerminalText } from "./receipt-presentation.js";
+import { observeReading, readingNote, startReading, type FileReading } from "./file-content.js";
 import { operationInputSnapshot, protectedDockerSnapshot, protectedSnapshot, refreshProtectedSnapshot, validatedSourceSnapshot, validationInputSnapshot } from "./protected-snapshot.js";
 import { managedTestCommand, type ManagedTestCommand } from "./managed-test-command.js";
 import { isDockerContainerID, isDockerWorkspacePath, type DockerWorkspaceSnapshot } from "./docker-validation.js";
@@ -1664,6 +1665,7 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
   const settledPassNotices = new Map<string, { readonly sessionID: string; readonly command: string }>();
   /** Registered checks that ran without a source binding; surfaced with their own native result. */
   const unboundValidationNotices = new Map<string, string>();
+  const fileReadings = new Map<string, FileReading>();
   /** Known outputs that a Mission shell wrote outside its recorded scope; shown once beside the native result. */
   const outsideScopeNotices = new Map<string, readonly string[]>();
   const goalValidationDefects = new Set<string>();
@@ -7918,7 +7920,11 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
         if (toolInput.sessionID) clearCoordinatorTaskWatchdog(toolInput.sessionID);
         return;
       }
-      await recordHostGoalEnd(toolInput, output);
+      const comparing = startReading(goalRoot(toolInput.sessionID ?? ""), toolInput.sessionID ?? "");
+      await observeReading(comparing, () => recordHostGoalEnd(toolInput, output));
+      const before = fileReadings.get(toolInput.callID ?? ""), note = readingNote(before ? [before, comparing] : [comparing]);
+      fileReadings.delete(toolInput.callID ?? "");
+      if (note) output.output = `${String(output.output ?? "")}\n\n${note}`;
       const unboundReason = toolInput.callID === undefined ? undefined : unboundValidationNotices.get(toolInput.callID);
       if (unboundReason !== undefined) {
         unboundValidationNotices.delete(toolInput.callID!);
@@ -8157,7 +8163,9 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
           : canonicalDeclaredValidationSequence(output.args.command, authorization.validationCommands);
         if (canonical !== undefined) output.args.command = canonical;
       }
-      await recordHostGoalStart(toolInput, output);
+      const comparing = startReading(goalRoot(toolInput.sessionID), toolInput.sessionID);
+      await observeReading(comparing, () => recordHostGoalStart(toolInput, output));
+      if (comparing.bytes) fileReadings.set(toolInput.callID, comparing);
       const directExecution = await input.runtimeBridge?.directMissionExecution?.(toolInput.sessionID);
       const coordinatorRoot = !directExecution && (isCoordinatorSession(toolInput.sessionID) || await recoverCoordinatorRoot(toolInput.sessionID));
       const readonlyDiagnosis = coordinatorRoot && toolInput.tool === "task" && isRecord(output.args)

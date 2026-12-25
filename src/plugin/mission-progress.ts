@@ -3,6 +3,7 @@ import { missionTitle, OperatorMissionRuntime } from "../core/operator-mission.j
 import { OperatorRuntime } from "../core/operator-runtime.js";
 import { V010_RUNTIME_PROFILE } from "../core/runtime-profile.js";
 import { formatWorkQuantity, projectWorkQuantity } from "../core/work-quantity.js";
+import { readingLabel } from "./file-content.js";
 import { providerWaitLabel, providerWaits } from "./provider-waits.js";
 import { missionWorkState } from "../core/work-quantity-observations.js";
 
@@ -33,7 +34,7 @@ export function missionProgressReader(directory: string, root: string, callID: s
     const title = running?.unit.title ?? last?.title ?? (mission.requirements[0] ? missionTitle(mission.requirements[0].text) : "Coordinator");
     const work = projectWorkQuantity(missionWorkState(directory, mission, run), mission.phase === "completed", mission.phase === "cancelled");
     const waiting = providerWaits(root);
-    return { description: `🐾 ${formatWorkQuantity(work)} · ${providerWaitLabel(root) ?? status}: ${title}`, sortie_progress: {
+    return { description: `🐾 ${formatWorkQuantity(work)} · ${providerWaitLabel(root) ?? readingLabel(root) ?? status}: ${title}`, sortie_progress: {
       provider_waits: waiting,
       work_quantity: work,
       mission_id: mission.id, phase: mission.phase, unit: running ? `${run!.runID}/${running.unit.id}` : last?.unit ?? null,
