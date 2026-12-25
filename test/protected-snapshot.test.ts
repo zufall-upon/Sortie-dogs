@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { currentSnapshotProtection, operationInputSnapshot, protectedSnapshot, refreshProtectedSnapshot, validatedSourceSnapshot, validationInputSnapshot } from "../dist/plugin/protected-snapshot.js";
 import { goalFingerprint } from "../dist/core/goal-bound.js";
+import { missionReviewSource } from "../dist/plugin/mission-review.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const exec = promisify(execFile);
@@ -228,6 +229,67 @@ test("external source/candidate inventory reuse never survives a refresh", async
   assert.notDeepEqual(await refreshProtectedSnapshot(root, pinned.binding), after);
 })));
 
+test("working files in the system's temporary directory are not the accepted result", async t => fixture(async root => fixture(async system => {
+  const saved = process.env.TMPDIR, key = process.platform === "win32" ? "TEMP" : "TMPDIR", temp = process.env[key];
+  process.env[key] = system;
+  t.after(() => { if (temp === undefined) delete process.env[key]; else process.env[key] = temp; if (saved !== undefined) process.env.TMPDIR = saved; });
+  const work = join(system, "checks"), script = join(work, "check.mjs"), result = join(root, "result.txt");
+  await mkdir(join(work, "target"), { recursive: true });
+  await writeFile(script, "process.exit(0)"); await writeFile(join(work, "target/cache.bin"), "built by the check"); await writeFile(result, "ready");
+  const same = async (pinned: Awaited<ReturnType<typeof validationPin>>) =>
+    assert.deepEqual(await refreshProtectedSnapshot(root, pinned.binding), { source: pinned.source, candidate: pinned.candidate });
+  const changed = async (pinned: Awaited<ReturnType<typeof validationPin>>) =>
+    assert.notEqual((await refreshProtectedSnapshot(root, pinned.binding))?.candidate, pinned.candidate);
+
+  const pinned = await validationPin(root, [], ["result.txt", `${work}/**`], [`node ${script}`]);
+  await rm(join(work, "target"), { recursive: true }); await writeFile(join(work, "someone-else.json"), "{}");
+  await same(pinned);
+  await writeFile(result, "edited after the check"); await changed(pinned);
+  await writeFile(result, "ready"); await same(pinned);
+
+  // The same directory still counts when it is what was asked for, an exact file, or a checkout.
+  const only = await validationPin(root, [], [`${work}/**`], ["node check.mjs"]);
+  await writeFile(join(work, "asset.txt"), "new"); await changed(only);
+  const exact = await validationPin(root, [], ["result.txt", join(work, "report.json")], ["node check.mjs"]);
+  await writeFile(join(work, "report.json"), "{}"); await changed(exact);
+  await exec("git", ["init", "--quiet"], { cwd: work });
+  const checkout = await validationPin(root, [], ["result.txt", `${work}/**`], ["node check.mjs"]);
+  await writeFile(join(work, "source.ts"), "edited"); await changed(checkout);
+})));
+
+test("a review keeps a temporary directory that one check accepted as the result, and names one it leaves out", async t => fixture(async root => fixture(async system => {
+  const key = process.platform === "win32" ? "TEMP" : "TMPDIR", saved = process.env[key];
+  process.env[key] = system;
+  t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  const stage = join(system, "stage"), source = join(stage, "engine.rs");
+  await mkdir(stage); await writeFile(source, "reviewed source"); await writeFile(join(root, "app.bin"), "deployed");
+  const built = await validationPin(root, [], [`${stage}/**`], ["node check.mjs"]);
+  const deployed = await validationPin(root, [], ["app.bin", `${stage}/**`], ["node check.mjs"]);
+  const run = { units: [] } as unknown as Parameters<typeof missionReviewSource>[1];
+  const review = async (...pins: typeof built[]) => missionReviewSource(root, run, [], undefined, { read: [], write: ["app.bin", `${stage}/**`],
+    validationBindings: pins.map(item => item.binding) } as unknown as Parameters<typeof missionReviewSource>[4]);
+
+  // Other work in a shared parent directory stays out while the stage and one exact file in it count.
+  const shared = async () => missionReviewSource(root, run, [], undefined, { read: [], write: ["app.bin", `${stage}/**`, `${system}/**`, join(system, "report.json")],
+    validationBindings: [built.binding, exact.binding] } as unknown as Parameters<typeof missionReviewSource>[4]);
+  await writeFile(join(system, "report.json"), "report");
+  const exact = await validationPin(root, [], ["app.bin", `${system}/**`, join(system, "report.json")], ["node check.mjs"]);
+  const before = (await shared()).candidateFingerprint;
+  await writeFile(join(system, "other-work.json"), "{}");
+  assert.equal((await shared()).candidateFingerprint, before);
+  await writeFile(join(system, "report.json"), "changed");
+  assert.notEqual((await shared()).candidateFingerprint, before);
+
+  const both = await review(built, deployed), one = await review(deployed);
+  assert.match(both.excerpt, /reviewed source/u);
+  assert.doesNotMatch(both.excerpt, /TEMPORARY WORKING DIRECTORIES/u);
+  assert.doesNotMatch(one.excerpt, /reviewed source/u);
+  assert.match(one.excerpt, /TEMPORARY WORKING DIRECTORIES: .*stage/u);
+  await writeFile(source, "edited after the review");
+  assert.notEqual((await review(built, deployed)).candidateFingerprint, both.candidateFingerprint);
+  assert.equal((await review(deployed)).candidateFingerprint, one.candidateFingerprint);
+})));
+
 test("new whole-project candidate proof ignores host bookkeeping but pins real and explicitly declared outputs", async () => fixture(async root => {
   await exec("git", ["init", "--quiet"], { cwd: root });
   await mkdir(join(root, ".sortie-dogs-v010/operators"), { recursive: true });
@@ -348,6 +410,23 @@ test("actual executable symlink retarget and shebang interpreter changes invalid
   await executable(first, "first interpreter");
   await rm(selected); await symlink(second, selected);
   assert.equal(await refreshProtectedSnapshot(root, pinned.binding), undefined);
+})));
+
+test("a restarted host with another PATH keeps a passed check while the same tools run it, and says why otherwise", async () => fixture(async root => fixture(async tools => {
+  const bin = join(tools, "bin"), other = join(tools, "other");
+  await mkdir(bin); await mkdir(other);
+  await executable(join(bin, "checker"), "#!/bin/sh\nexit 0\n"); await writeFile(join(root, "result.txt"), "ready");
+  const previous = process.env.PATH; process.env.PATH = bin + delimiter + previous;
+  try {
+    const pinned = await validationPin(root, [], ["result.txt"], ["checker result.txt"]), reasons: string[] = [];
+    const now = () => refreshProtectedSnapshot(root, pinned.binding, reason => reasons.push(reason));
+    process.env.PATH = [other, bin, previous, join(tools, "added")].join(delimiter);
+    assert.deepEqual(await now(), { source: pinned.source, candidate: pinned.candidate });
+    assert.deepEqual(reasons, []);
+    await executable(join(other, "checker"), "#!/bin/sh\nexit 1\n");
+    assert.equal(await now(), undefined, "another tool of that name now comes first");
+    assert.deepEqual(reasons, ["validation-toolchain-changed"]);
+  } finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
 })));
 
 test("temporary PATH assignment pins the actual next command and compiler wrappers retain their selected compiler", async () => fixture(async root => fixture(async tools => {

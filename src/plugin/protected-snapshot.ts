@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, open, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { goalFingerprint, type GoalEvidence } from "../core/goal-bound.js";
 import { normalizeManifestScope } from "../core/path.js";
@@ -202,6 +203,31 @@ export function snapshotScratchExclusion(binding: Binding, currentProtection: re
   };
 }
 
+/** A directory grant under the system's temporary directory holds working files: checks fill it, somebody cleans it up
+ * and other work may share it. It is not the result being accepted, unless it is the only output, is read as input,
+ * belongs to a repository or is where a check runs. Exact files stay pinned, and so does a script the check command starts
+ * directly; one passed to an interpreter as an argument needs an exact or read entry. */
+export async function temporaryOutputs(projectRoot: string, manifest: Pick<OperationManifest, "read" | "write">,
+  directories: readonly (string | undefined)[] = []): Promise<ReadonlySet<string>> {
+  const actual = (entry: string) => resolve(projectRoot, normalizeManifestScope(entry).path);
+  const roots = [tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])].map(path => resolve(path));
+  roots.push(...await Promise.all(roots.map(path => realpath(path).catch(() => path))));
+  const reads = manifest.read.map(actual), found = new Set<string>();
+  for (const entry of manifest.write) {
+    const path = actual(entry), root = roots.find(item => !outside(item, path));
+    if (!root || !normalizeManifestScope(entry).directory || !outside(projectRoot, path) || !outside(path, projectRoot)) continue;
+    if (reads.some(input => !outside(input, path))) continue;
+    if (directories.some(directory => directory !== undefined && !outside(path, resolve(projectRoot, directory)))) continue;
+    let repository = false;
+    for (let at = path; !repository && !outside(root, at); at = dirname(at)) {
+      repository = await lstat(join(at, ".git")).then(() => true, () => false);
+      if (dirname(at) === at) break;
+    }
+    if (!repository) found.add(path);
+  }
+  return manifest.write.every(entry => found.has(actual(entry))) ? new Set() : found;
+}
+
 async function snapshotProtection(projectRoot: string, manifest: Pick<OperationManifest, "read" | "write">,
   directory?: string, protectUninspectedRoots = false, filesystemOnlyAlternates: boolean | readonly string[] = false): Promise<string[]> {
   const actual = (entry: string) => resolve(projectRoot, normalizeManifestScope(entry).path);
@@ -263,7 +289,7 @@ export async function currentSnapshotProtection(projectRoot: string, manifest: P
   return snapshotProtection(projectRoot, manifest, directory, false, options.filesystemOnlyAlternateRoots ?? false);
 }
 
-type SnapshotUnavailable = "manifest-unreadable" | "manifest-hash-mismatch" | "validation-contract-changed" |
+export type SnapshotUnavailable = "manifest-unreadable" | "manifest-hash-mismatch" | "validation-contract-changed" |
   "validation-environment-changed" | "validation-toolchain-changed" | "source-or-candidate-unavailable";
 type ReportUnavailable = (reason: SnapshotUnavailable) => void;
 
@@ -276,11 +302,14 @@ async function snapshotManifest(projectRoot: string, binding: Binding, report?: 
     const currentEnvironment: Record<string, unknown> = environment(manifest);
     // Compare the saved environment recipe only. Old proof cannot gain new cache exclusions
     // or lose validity merely because new captures bind additional environment variables.
-    const boundEnvironment = Object.fromEntries(Object.keys(binding.freshness.environment).map(key => [key, currentEnvironment[key]]));
+    // PATH only selects tools. Where the selected ones are recorded below, compare those: a restarted host often
+    // starts with other entries, which changes neither the tools nor the files a check has passed with.
+    const compared = Object.entries(binding.freshness.environment).filter(([key]) => key !== "PATH" || !binding.freshness!.toolchain);
+    const boundEnvironment = Object.fromEntries(compared.map(([key]) => [key, currentEnvironment[key]]));
     if (![validationContractHash(manifest), legacyValidationContractHash(manifest)].includes(binding.freshness.contract_hash)) {
       report?.("validation-contract-changed"); return undefined;
     }
-    if (goalFingerprint(boundEnvironment) !== goalFingerprint(binding.freshness.environment)) {
+    if (goalFingerprint(boundEnvironment) !== goalFingerprint(Object.fromEntries(compared))) {
       report?.("validation-environment-changed"); return undefined;
     }
     const toolchain = binding.freshness.toolchain;
@@ -459,13 +488,14 @@ export async function validatedSourceSnapshot(projectRoot: string, binding: Bind
   const protection = [...new Set([...(binding.freshness?.protected_paths ?? []),
     ...await snapshotProtection(projectRoot, current.manifest, binding.freshness?.toolchain?.directory, true, true)])];
   const reads = current.manifest.read.map(entry => resolve(projectRoot, normalizeManifestScope(entry).path));
+  const temporary = await temporaryOutputs(projectRoot, current.manifest, [binding.freshness?.toolchain?.directory]);
   const currentBinding = binding.freshness ? { ...binding, freshness: { ...binding.freshness, protected_paths: protection } } : binding;
   // A populated directory grant can contain real untracked or ignored inputs.
   // Tracked files alone are not a complete inventory. Unless the whole directory
   // is already a read input or configured scratch, retain the full recipe.
   for (const entry of binding.validation_policy === undefined ? current.manifest.write : []) {
     const output = resolve(projectRoot, normalizeManifestScope(entry).path);
-    if (reads.some(input => !outside(input, output)) || snapshotScratchExcluded(currentBinding, output)) continue;
+    if (reads.some(input => !outside(input, output)) || temporary.has(output) || snapshotScratchExcluded(currentBinding, output)) continue;
     const stat = await lstat(output).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return undefined;
@@ -493,7 +523,8 @@ export async function protectedSnapshot(authorization: { manifestPath: string; m
     const path = normalizeManifestScope(entry);
     return path.kind === "relative" ? resolve(authorization.projectRoot, path.path) : resolve(path.path);
   });
-  const candidatePaths = actualPaths(manifest.write);
+  const temporary = await temporaryOutputs(authorization.projectRoot, manifest, [options.directory]);
+  const candidatePaths = actualPaths(manifest.write).filter(path => !temporary.has(path));
   const sourcePaths = [...new Set([...actualPaths(manifest.read), ...candidatePaths])];
   const external = sourcePaths.some(path => outside(authorization.projectRoot, path));
   // The project root has an empty relative path, which is not a valid evidence path.
@@ -574,9 +605,10 @@ export async function refreshProtectedSnapshot(projectRoot: string, binding: Bin
       protected_paths: [...new Set([...binding.freshness.protected_paths, ...protection])] } };
     // A compatible scope-only revision does not change old proof. Newly materialized outputs
     // outside its protected recipe do change the candidate; absent execution grants do not.
+    const temporary = await temporaryOutputs(projectRoot, current.manifest, [binding.freshness?.toolchain?.directory]);
     for (const entry of current.manifest.write) {
       const path = resolve(projectRoot, normalizeManifestScope(entry).path);
-      if (snapshotScratchExcluded(binding, path) || candidatePaths.some(root => !outside(root, path)) || !await lstat(path).catch(() => undefined)) continue;
+      if (temporary.has(path) || snapshotScratchExcluded(binding, path) || candidatePaths.some(root => !outside(root, path)) || !await lstat(path).catch(() => undefined)) continue;
       sourcePaths.push(path); candidatePaths.push(path);
     }
   }

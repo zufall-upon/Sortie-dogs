@@ -1230,8 +1230,12 @@ process.exit(existsSync('.git/sortie-dogs/join-release') ? ${reviewJoin === "fai
         if (delegated) agents.first!.parentID = "root";
         await prompt("root", "Create the earlier root-owned result");
         const previous = await tool("root", "start_mission", { requirements: ["Create the earlier result"] });
+        assert.equal(previous.conversation, undefined, "a short conversation needs no size");
+        if (delegated) history.root!.push({ id: "msg_long", type: "assistant", agent: agents.root!.agent, content: [],
+          time: { created: Date.now(), completed: Date.now() }, tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 230_000, write: 0 } } });
         const first = await tool("root", "plan_units", { executor: delegated ? "worker" : "self", units: [{ title: "First", objective: "Write the first result",
           read: ["check.mjs"], write: ["result.txt"], validation: ["node check.mjs ready"] }] });
+        if (delegated) assert.equal(first.conversation?.tokens, 230_005);
         let workerCall: Awaited<ReturnType<typeof before>> | undefined;
         const actor = delegated ? "first" : "root";
         if (delegated) {
@@ -3904,6 +3908,58 @@ for (const [request, requestQuote, reviewerQuote, workspace] of [
       await after(methodDispatch, "Current result ready", { sessionID: "author" });
       assert.equal((await tool("root", "complete_mission")).status, "succeeded");
     }
+  } finally { cleanup?.(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("V2 a Coordinator is active while it works and resumable once it ended, whatever the conversation still shows", async () => {
+  await mkdir(resolve("_testenv"), { recursive: true });
+  const directory = await mkdtemp(resolve("_testenv/mission-coordinator-state-"));
+  const fixture = contextFixture();
+  const history: Record<string, unknown[]> = { root: [] }, inbox: Record<string, unknown[]> = {};
+  const agents: Record<string, Record<string, unknown>> = { root: { agent: "dog-operator" }, coordinator: { agent: "dogs-coordinator", parentID: "root" } };
+  let active: Record<string, unknown> = {};
+  const model = { providerID: "openai", id: "gpt-6-sol" };
+  const context = { ...fixture.context, location: { directory }, session: { ...fixture.context.session,
+    get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, model, ...agents[sessionID] }),
+    context: async ({ sessionID }: { sessionID: string }) => history[sessionID] ?? [],
+    active: async () => active, inbox: { list: async ({ sessionID }: { sessionID: string }) => inbox[sessionID] ?? [] },
+    list: async ({ parentID }: { parentID?: string }) => ({ cursor: {}, data: Object.entries(agents)
+      .filter(([, info]) => info.parentID === parentID).map(([id, info]) => ({ id, model, ...info })) }) } } as unknown as OpenCodeV2Context;
+  const cleanup = await V2Plugin.setup(context);
+  try {
+    const missions = new OperatorMissionRuntime(directory, V010_RUNTIME_PROFILE);
+    await missions.capture("root", { id: "msg_request", text: "Build the chart and deploy it after closing" });
+    const task = missions.task(await missions.start("root", ["Build the chart and deploy it after closing"]));
+    const dispatch = async (id: string, input: Record<string, unknown>) => {
+      const event = { sessionID: "root", agent: "dog-operator", tool: "subagent", id, input: { agent: task.subagent_type, description: "Chart", ...input } };
+      await fixture.toolHooks.get("execute.before")!(event);
+      return event;
+    };
+    const first = await dispatch("call_first", { prompt: task.prompt });
+    await fixture.sessionHooks.get("prompt")!({ sessionID: "coordinator", messageID: "msg_child",
+      prompt: { text: `You are a subagent spawned by another session.\n${task.prompt}` } });
+    // The host completes a launch at once; its child keeps working in the background.
+    history.root!.push({ id: "msg_first", type: "assistant", agent: "dog-operator", content: [{ type: "tool", id: first.id, name: "subagent",
+      state: { status: "completed", input: first.input, content: [], metadata: { sessionID: "coordinator", status: "running" } } }] });
+    const status = fixture.tools.find(tool => tool.name === "sortie_v010_operator_status") as {
+      execute(input: unknown, context: unknown): Promise<{ content: string }>; };
+    const read = async () => JSON.parse((await status.execute({}, { sessionID: "root", agent: "dog-operator" })).content).coordinator_dispatch;
+    active = { coordinator: {} };
+    assert.equal(await read(), "active", "a launched Coordinator is still working");
+    active = { reviewer: {} }; agents.reviewer = { agent: "dog-reviewer-v010", parentID: "coordinator" };
+    Object.assign(agents.coordinator!, { outcome: "succeeded", time: { idle: Date.now() + 1 } });
+    assert.equal(await read(), "active", "its Reviewer's report will wake it");
+    active = {}; inbox.coordinator = [{ id: "msg_report" }];
+    assert.equal(await read(), "active", "an undelivered report too");
+    // An idle conversation was replaced by a checkpoint: neither the launch nor the completion notice is in it.
+    inbox.coordinator = []; history.root = [{ id: "msg_compaction", type: "compaction", status: "completed", summary: "Earlier work" }];
+    assert.equal(await read(), "resumable");
+
+    const second = await dispatch("call_second", { sessionID: "coordinator", prompt: "Deploy it now" });
+    assert.equal((await missions.required("root")).callID, second.id, "the ended Coordinator takes the next step instead of refusing it");
+    assert.equal(await read(), "active", "an earlier end does not close a launch that has not started yet");
+    Object.assign(agents.coordinator!, { time: { idle: Date.now() + 1_000 } });
+    assert.equal(await read(), "resumable");
   } finally { cleanup?.(); await rm(directory, { recursive: true, force: true }); }
 });
 

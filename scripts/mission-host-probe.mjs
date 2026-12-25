@@ -1,5 +1,5 @@
 // Runs whole Missions on the real OpenCode V2 host with a scripted local model: no credentials, no model cost.
-// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|cold|scout|sequence|switch|aside] [codemode]
+// usage: node scripts/mission-host-probe.mjs <sortie-dogs.tgz> <output-directory> [delegate|relaunch|restart|limit|cold|scout|sequence|switch|aside|later] [codemode]
 // delegate: a Worker receives a note while it runs, uses ordinary shell forms and a multiline check.
 // relaunch: our own hook refuses an operation once; the Coordinator then runs it, is checked by review_mission
 //           itself, and an unusable Reviewer choice still leads to an independent Review.
@@ -14,6 +14,8 @@
 //           the long Operator conversation, whose cache only the Operator can read, from a checkpoint.
 // aside:    the user asks for separate work while the first Mission waits for acceptance. The second is completed first;
 //           the first is then continued by its own Coordinator, checked again and accepted.
+// later:    the Coordinator ends its turn because the rest has to wait. The user returns after the cache expired, so the
+//           Operator continues from a checkpoint that no longer shows the launch, and sends the same Coordinator on.
 // codemode: the host's `full_codemode` flag, on by default in OpenCode Dev, where models reach read and shell
 //           only through scripts sent to `execute`.
 import assert from 'node:assert/strict';
@@ -29,9 +31,10 @@ const text = value => typeof value === 'string' ? value : Array.isArray(value) ?
 const json = value => { try { return JSON.parse(value.slice(value.indexOf('{'), value.lastIndexOf('}') + 1)); } catch { return undefined; } };
 
 const REMOVE = 'rm -r -- fixture-output';
-const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], cold: [], scout: [], sequence: [], switch: [], aside: [] };
+const EXPECTED_REFUSALS = { delegate: [], relaunch: ['shell'], restart: ['shell'], limit: [], cold: [], scout: [], sequence: [], switch: [], aside: [], later: [] };
 const SCOUT_READS = 12, LATER = 'Is anything left to do?', COLD_AFTER = 20;
 const ASIDE = 'A question for Build only.', FOLLOW = 'Please also record the follow-up.', BACK = 'Operator, please accept it.';
+const CONTINUE = 'The time has come, please do the rest.', HELD = 'Waiting until later.';
 const SEPARATE = 'Separately, please write the second file now.', RETURN = 'Go back to the first request and finish it.';
 
 /** Each role answers from what it has already done in this conversation, like a very predictable model. */
@@ -69,6 +72,15 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (starts.length === 2) return !seen(RETURN) ? 'The second file is done.' : start({ mission_id: json(result(completes[0].id)).set_aside_missions[0].mission_id });
     return 'Finished.';
   }
+  if (role === 'operator' && scenario === 'later' && seen(CONTINUE)) {
+    if (!did('sortie_v010_operator_status')) return { name: 'sortie_v010_operator_status', args: {} };
+    if (!tasks.length) return { name: 'subagent', args: { agent: 'dogs-coordinator', description: 'Do the rest', prompt: CONTINUE, model: 'mock/coordinator',
+      sessionID: /coordinator_session_id\W+(ses_\w+)/u.exec(result(last('sortie_v010_operator_status').id))?.[1] } };
+    if (result(tasks[0].id).includes('Not delivered')) return 'The Coordinator could not be reached.';
+    if (!messages.slice(messages.findLastIndex(message => message.tool_calls?.some(call => call.id === tasks[0].id))).some(message => text(message.content).includes('state="completed"'))) return 'Waiting for the Coordinator.';
+    if (!did('sortie_v010_complete_mission')) return { name: 'sortie_v010_complete_mission', args: {} };
+    return 'Finished.';
+  }
   if (role === 'operator') {
     if (seen(LATER)) return 'Nothing is left.';
     if (!did('sortie_v010_start_mission')) return { name: 'sortie_v010_start_mission', args: { requirements: ['Write the requested fact into out/result.txt'], preferred_executor: 'coordinator',
@@ -81,6 +93,7 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (!own.length) return send(json(result(last('sortie_v010_start_mission').id)).task);
     if (ended() < (scenario === 'scout' && seen('state="completed"') && messages.some(message => text(message.content).includes('SCOUT_ANSWER') && text(message.content).includes('state="completed"')) ? 2 : 1)) return 'Waiting for the Coordinator.';
     if (scenario === 'switch' && !seen(BACK)) return 'Waiting for the user.';
+    if (scenario === 'later') return HELD;
     if (!did('sortie_v010_complete_mission')) return { name: 'sortie_v010_complete_mission', args: {} };
     return 'Finished.';
   }
@@ -125,7 +138,9 @@ export function script(role, messages, scenario = 'delegate', project = '') {
     if (!seen('state="completed"')) return 'Waiting for the Worker.';
     if (scenario === 'switch' && !seen(FOLLOW)) return 'Waiting for the follow-up.';
     if (!did('sortie_v010_review_mission')) return { name: 'sortie_v010_review_mission', args: { risk_tags: [] } };
-    if (!did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'The fact was written and checked.' } };
+    if (scenario === 'later' && !did('sortie_v010_submit_mission')) return { name: 'sortie_v010_submit_mission', args: { status: 'blocked', summary: 'Written and checked. The rest has to wait.' } };
+    if (scenario === 'later' && !seen(CONTINUE)) return HELD;
+    if (calls.filter(call => call.name === 'sortie_v010_submit_mission').length < (scenario === 'later' ? 2 : 1)) return { name: 'sortie_v010_submit_mission', args: { status: 'ready', summary: 'The fact was written and checked.' } };
     return 'Candidate submitted.';
   }
   const prompt = messages.filter(message => message.role === 'user').map(message => text(message.content)).join('\n');
@@ -165,13 +180,13 @@ function startModel(scenario, project) {
     if (answer.name && !input.tools.some(tool => tool.function?.name === answer.name) && input.tools.some(tool => tool.function?.name === 'execute')) {
       answer = { name: 'execute', args: { code: `return await tools.${answer.name}(${JSON.stringify(answer.args)})` } };
     }
-    requests.push({ role, at: Date.now(), size: body.length, checkpoint: body.includes('no model wrote it'), later: body.includes(LATER), tools: input.tools?.map(tool => tool.function?.name), messages: input.messages?.length, answer });
+    requests.push({ role, at: Date.now(), size: body.length, checkpoint: body.includes('no model wrote it'), launch: body.includes('SORTIE_MISSION_REF'), later: body.includes(LATER), tools: input.tools?.map(tool => tool.function?.name), messages: input.messages?.length, answer });
     const delta = typeof answer === 'string' ? { role: 'assistant', content: answer }
       : { role: 'assistant', tool_calls: [{ index: 0, id: `call_${requests.length}`, type: 'function', function: { name: answer.name, arguments: JSON.stringify(answer.args) } }] };
     const event = value => response.write(`data: ${typeof value === 'string' ? value : JSON.stringify({ id: `r${requests.length}`, object: 'chat.completion.chunk', created: 1, model: role, ...value })}\n\n`);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     event({ choices: [{ index: 0, delta, finish_reason: null }] });
-    const size = scenario === 'cold' && role === 'worker' || ['cold', 'switch'].includes(scenario) && answer === 'Finished.' ? 150_000 : 10;
+    const size = scenario === 'cold' && role === 'worker' || ['cold', 'switch'].includes(scenario) && answer === 'Finished.' || role === 'operator' && answer === HELD ? 150_000 : 10;
     event({ choices: [{ index: 0, delta: {}, finish_reason: typeof answer === 'string' ? 'stop' : 'tool_calls' }], usage: { prompt_tokens: size, completion_tokens: 5, total_tokens: size + 5 } });
     event('[DONE]'); response.end();
   });
@@ -182,13 +197,13 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
   const fixture = await installedFixture(resolve(tgz), resolve(directory), 'v017', { nested: false });
   const { project } = fixture, env = { ...fixture.env, OPENCODE_FLAGS: codemode ? 'full_codemode' : '-full_codemode' }, model = await startModel(scenario, fixture.project);
   const models = Object.fromEntries(['operator', 'coordinator', 'worker', 'reviewer', 'scout', 'build'].map(id => [id, { modelID: id, name: id,
-    capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: scenario === 'cold' ? 1_000_000 : 200_000, output: 4096 } }]));
+    capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: ['cold', 'later'].includes(scenario) ? 1_000_000 : 200_000, output: 4096 } }]));
   await writeFile(env.OPENCODE_CONFIG, JSON.stringify({ providers: { mock: { name: 'Scripted', package: '@opencode/ai/providers/openai-compatible',
     settings: { baseURL: model.url, apiKey: 'none' }, models } }, permission: 'allow' }, null, 2));
   await writeFile(join(project, 'check.mjs'), `import { readFileSync } from 'node:fs';\nif (readFileSync('out/result.txt', 'utf8') !== '${NOTE}\\n') process.exit(1);\nconsole.log('PASS', process.argv.slice(2).join(' '));\n`);
   await mkdir(join(project, 'fixture-output')); await writeFile(join(project, 'fixture-output/old.txt'), 'old\n');
   await command('git', ['init', '--quiet'], project, env);
-  if (scenario === 'cold') {
+  if (['cold', 'later'].includes(scenario)) {
     const file = join(fixture.installed, 'dist/plugin/cold-resume.js'), source = await readFile(file, 'utf8');
     assert.ok(source.includes('60 * 60_000')); await writeFile(file, source.replace('60 * 60_000', `${COLD_AFTER} * 1_000`));
   }
@@ -230,6 +245,11 @@ export async function probe(tgz, directory, scenario = 'delegate', codemode = fa
       const settled = async phase => { let value; await until(async () => (value = await state('missions').catch(() => undefined))?.phase === phase); await new Promise(wait => setTimeout(wait, 2_000)); return value?.id; };
       first = await settled('submitted'); await run(SEPARATE, ['--session', root()]);
       second = await settled('completed'); await run(RETURN, ['--session', root()]);
+    }
+    if (scenario === 'later') {
+      await until(() => model.requests.some(item => item.role === 'operator' && item.answer === HELD));
+      await new Promise(wait => setTimeout(wait, (COLD_AFTER + 3) * 1_000));
+      await run(CONTINUE, ['--session', root()]);
     }
     const deadline = Date.now() + (['limit', 'cold'].includes(scenario) ? 180_000 : 90_000);
     let mission;
@@ -284,6 +304,11 @@ if (process.argv[1] && import.meta.url === new URL(`file://${resolve(process.arg
     assert.ok(result.requests.some(item => item.answer === 'Build passed it on.'), 'Build could not reach the Coordinator');
     const later = result.requests.filter(item => item.role === 'build' && item.later);
     assert.ok(later.length === 1 && later[0].checkpoint, 'the agent that took over paid for the whole conversation');
+  }
+  if (result.scenario === 'later') {
+    const status = result.requests.find(item => item.role === 'operator' && item.answer?.name === 'sortie_v010_operator_status' || item.role === 'operator' && String(item.answer?.args?.code).includes('operator_status'));
+    assert.ok(status?.checkpoint, 'the Operator did not continue from a checkpoint');
+    assert.ok(!result.requests.some(item => item.answer === 'The Coordinator could not be reached.'), 'a Coordinator that ended was still treated as working');
   }
   if (result.scenario === 'aside') {
     const [first, second, last] = result.missions;

@@ -259,6 +259,21 @@ test("a finding reopens the work its correction touches, not everything already 
   assert.equal(projectWorkQuantity(state).n, finished, "a finished correction returns to where the review started");
 });
 
+test("repeating a check with a narrower scope finishes the work it reopened", () => {
+  const first = work(["src/**", "scratch/**"], ["npm test"]), m = mission(), r = run([first]);
+  let state = planWorkQuantity(m, [first], r);
+  observeWorkQuantity(state, { kind: "change", paths: ["src/a.ts"], unit: "run-one/unit-1" });
+  r.units.forEach(unit => unit.status = "succeeded"); syncWorkQuantity(state, m, r);
+  const finished = projectWorkQuantity(state).n;
+  observeWorkQuantity(state, { kind: "change", paths: ["scratch/target"], unit: "run-one/unit-1" });
+  const again = work(["src/**"], ["npm test"]), next = run([again], "run-two");
+  m.runID = next.runID;
+  state = planWorkQuantity(m, [again], next, state);
+  next.units.forEach(unit => unit.status = "succeeded"); syncWorkQuantity(state, m, next);
+  assert.ok(projectWorkQuantity(state).n >= finished, `${projectWorkQuantity(state).n} < ${finished}`);
+  assert.ok(!projectWorkQuantity(state).remaining_kinds.includes("implementation"));
+});
+
 test("terminal operation failure can finish result collection but not formal acceptance", () => {
   const m = mission(["Run once and collect its result"]), r = run(), state = planWorkQuantity({ ...m,
     kind: "operation", execution: { commands: ["run benchmark"], directory: ".", observations: [] } }, [work()], r);

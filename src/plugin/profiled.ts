@@ -878,11 +878,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             const saved = await observeWorkerTerminal(mission!, run, attempt, true);
             if (saved.status === "ready") return { callID: unit.callID, childSessionID: unit.childSessionID!, cancelled: false, nativeOutcome: saved.terminal.outcome };
           }
-          const history = await messages(run.operatorSessionID ?? root).catch(() => []);
-          const terminal = history.flatMap(message => record(message.info) && message.info.role === "assistant" &&
-            message.info.sessionID === (run!.operatorSessionID ?? root) && Array.isArray(message.parts) ? message.parts : []).filter(part =>
-            record(part) && part.type === "tool" && part.tool === "task" && part.callID === unit.callID && record(part.state) &&
-            ["completed", "error"].includes(String(part.state.status)));
+          const terminal = (await dispatchParts(run.operatorSessionID ?? root, unit.callID, run.createdAt).catch(() => [])).filter(part =>
+            record(part.state) && ["completed", "error"].includes(String(part.state.status)));
           if (terminal.length !== 1) return undefined;
           const terminalState = record(terminal[0]) && record(terminal[0].state) ? terminal[0].state : undefined;
           if (!terminalState || (record(terminalState.input) && (attempt?.dispatchFingerprint
@@ -1255,11 +1252,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       if (exact) return { status: "ready", terminal: saved };
       if (!child || !attempt.callID || !record(info)) return { status: "non_rescue", reason: "terminal_record_unavailable" };
       if (taskEnd === undefined) {
-        const history = await messages(owner).catch(() => undefined);
-        if (!history) return { status: "non_rescue", reason: "task_terminal_records_unavailable" };
-        const terminal = history.flatMap(message => record(message.info) && message.info.role === "assistant" &&
-          message.info.sessionID === owner && Array.isArray(message.parts) ? message.parts : [])
-          .filter(part => record(part) && part.type === "tool" && part.tool === "task" && part.callID === attempt.callID);
+        const terminal = await dispatchParts(owner, attempt.callID, run.createdAt).catch(() => undefined);
+        if (!terminal) return { status: "non_rescue", reason: "task_terminal_records_unavailable" };
         if (terminal.length !== 1 || !record(terminal[0]) || !record(terminal[0].state) ||
             !["completed", "error"].includes(String(terminal[0].state.status))) return { status: "non_rescue", reason: "task_terminal_record_missing" };
         const state = terminal[0].state;
@@ -1290,6 +1284,30 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         callID: attempt.callID, childSessionID: child, ownerSessionID: owner,
         outcome: taskEnd === "failed" || ["failed", "interrupted", "cancelled"].includes(String(info.outcome)) ? "failed" : "completed", descendants } };
     }
+    /** What the host shows the Coordinator doing. The conversation cannot tell: a launch is recorded as completed while its
+     * child still works, and a checkpoint of a long conversation leaves both the launch and its result behind. */
+    async function coordinatorWork(root: string, child: string): Promise<{ working: boolean; idleAt?: number } | undefined> {
+      const active = payload(await session("active", {}).catch(() => undefined));
+      if (!record(active)) return undefined;
+      if (Object.hasOwn(active, child)) return { working: true };
+      const request = { path: { id: child }, query: { directory: input.directory } };
+      const [info, inbox, children] = await Promise.all(["get", "inbox", "children"].map(async method =>
+        payload(await session(method, request).catch(() => undefined))));
+      if (!record(info) || info.parentID !== root || !Array.isArray(inbox) || !Array.isArray(children)) return undefined;
+      // Its own Worker or Reviewer still reports to it, which continues it.
+      if (inbox.length || children.some(item => record(item) && typeof item.id === "string" && Object.hasOwn(active, item.id))) return { working: true };
+      if (!["succeeded", "completed", "failed", "interrupted", "cancelled"].includes(String(info.outcome))) return undefined;
+      const idle = record(info.time) ? info.time.idle : undefined;
+      return { working: false, ...(typeof idle === "number" ? { idleAt: idle } : {}) };
+    }
+    /** The recorded Task calls of one dispatch, also when a checkpoint has taken them out of the active conversation. */
+    async function dispatchParts(owner: string, callID: string, since: string): Promise<Record<string, unknown>[]> {
+      const matching = (history: readonly Record<string, unknown>[]) => history.flatMap(message => record(message.info) && message.info.role === "assistant" &&
+        message.info.sessionID === owner && Array.isArray(message.parts) ? message.parts : []).filter((part): part is Record<string, unknown> =>
+        record(part) && part.type === "tool" && part.tool === "task" && part.callID === callID);
+      const current = matching(await messages(owner));
+      return current.length ? current : matching(await reviewMessages(owner, since).catch(() => []));
+    }
     async function reconcileMissionDispatch(root: string): Promise<OperatorMission | undefined> {
       const mission = await missions.read(root);
       if (!mission?.dispatchOpen || !mission.callID || ["cancelled", "completed"].includes(mission.phase)) return mission;
@@ -1299,15 +1317,22 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
       // The native record, not that cache, decides whether this exact dispatch can be resumed.
       const history = await messages(root);
       const expected = missions.task(mission);
-      const finished = history.flatMap(message => Array.isArray(message.parts) ? message.parts : []).filter(part =>
-        record(part) && part.type === "tool" && part.tool === "task" && part.callID === mission.callID &&
-        record(part.state) && ["completed", "error"].includes(String(part.state.status)) &&
+      const sent = history.flatMap(message => Array.isArray(message.parts) ? message.parts : []).filter(part =>
+        record(part) && part.type === "tool" && part.tool === "task" && part.callID === mission.callID);
+      const finished = sent.filter(part => record(part) && record(part.state) && ["completed", "error"].includes(String(part.state.status)) &&
         record(part.state.input) && part.state.input.subagent_type === profileAgent(profile, "dog-operator") &&
         (mission.coordinator !== null
           ? part.state.input.task_id === undefined || part.state.input.task_id === mission.coordinator
           : part.state.input.prompt === expected.prompt && part.state.input.task_id === expected.task_id));
-      if (finished.length !== 1) return mission;
       const child = mission.coordinator ?? mission.authorContinuation?.child;
+      const work = input.nativeBackground && mission.coordinator ? await coordinatorWork(root, mission.coordinator) : undefined;
+      const ended = work && !work.working && (mission.dispatchedAt === undefined || work.idleAt !== undefined && work.idleAt >= mission.dispatchedAt);
+      if (finished.length === 1) {
+        // A failed call started nothing. A completed one only launched the child, which the host shows as working or not started yet.
+        const launch = finished[0];
+        if (work && !ended && (work.working || work.idleAt !== undefined) && record(launch) && record(launch.state) &&
+            launch.state.status === "completed") return mission;
+      } else if (sent.length || !ended) return mission;
       if (child) {
         const who = await identity(child);
         if (who.parent !== root || who.role !== "dog-operator") return mission;
@@ -2148,7 +2173,7 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
             ? mission!.review!.result?.trim() || t("独立Reviewの未解決証拠あり", "Independent Review has unconfirmed evidence") : undefined;
           const gapSummary = reviewGaps?.replace(/^EVIDENCE_GAPS\s*/u, "").replace(/\s+/gu, " ").slice(0, 500);
           const text = withMissionOperationOutcome(`✅ **DONE** \`${state.runID}\` — declared checks passed; Operator accepted the result.`, mission) + `\n\n` +
-            `**${t("変更点", "Changes")}:** ${state.units.map(unit => unit.unit.title).join("; ")}\n\n` +
+            `**${t("変更点", "Changes")}:** ${mission ? missionTitle(mission.requirements[0]!.text) : state.units.map(unit => unit.unit.title).join("; ")}\n\n` +
             `**${t("確認結果", "Validation")}:** ${t("宣言検証合格", "Declared checks passed")} — ${[...new Set(state.units.flatMap(unitValidation))].join("; ")}` +
             (mission?.review ? `\n${t("レビュー", "Review")}: ${mission.review.verdict === "self-rechecked" ? t("修正著者の自己再確認（独立PASSではない）", "Author self-rechecked (not independent PASS)") : mission.review.verdict === "evidence-gaps" ? t("証拠不足を残して受入れ（レビューPASSではない）", "Accepted with evidence gaps (not Review PASS)") : mission.review.verdict}.` : "") +
             (mission?.deliveryObservation?.head ? `\nCommit: ${mission.deliveryObservation.head} (${mission.deliveryObservation.branch ?? "detached"}; clean=${mission.deliveryObservation.clean})` : "") +
