@@ -2139,14 +2139,17 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
     tools[complete] = { description: "Root-only explicit acceptance request. Verifies current canonical evidence and closes this exact run without parsing final prose.",
       args: { run_id: stringSchema, acceptance_fingerprint: stringSchema }, execute: async (args, context) => {
         await requireRoot(context.sessionID);
-        const state = await operators.required(context.sessionID);
+        let state = await operators.required(context.sessionID);
         let mission = await missions.read(context.sessionID);
         if (mission) mission = await reconcileMissionExecution(context.sessionID, mission, state);
         if (mission?.kind === "operation" && !missionExecutionComplete(mission)) return JSON.stringify({
           status: "not-ready", operation_status: missionExecutionStatus(mission),
           next_action: missionExecutionRecoveryAction(mission) ?? "The requested operation has not completed. Preserve its real outcome; auxiliary checks and a bounded review do not complete it. Continue the declared operation or report its blocker.",
           packet: missionPacket(mission, state) });
-        if (mission && !["completed", "cancelled"].includes(mission.phase)) await assertMissionReview(context.sessionID, mission);
+        if (mission && !["completed", "cancelled"].includes(mission.phase)) {
+          await assertMissionReview(context.sessionID, mission);
+          state = await operators.required(context.sessionID);
+        }
         if (args.run_id !== state.runID || args.acceptance_fingerprint !== state.acceptanceFingerprint) throw new Error("operator-completion-identity-mismatch");
         if (state.fabric) await operators.assertFabricDelivered(state);
         if (!["awaiting-acceptance", "completed"].includes(state.phase) || state.units.some(unit => unit.status !== "succeeded")) {
@@ -5204,6 +5207,8 @@ export function createProfiledPlugin(profile: RuntimeProfile, assetVersion: stri
         author, callID, promptID, messageID: info.id, nativeOutcome: "completed", result: text, ...checked };
     }
     async function assertMissionReview(root: string, mission: OperatorMission) {
+      // The host wakes this caller with the Reviewer's report before any tool of ours has seen that Reviewer end.
+      mission = (await reconcileReview(root, mission)).mission;
       const run = await operators.required(root), review = mission.review;
       await assertCorrectionValidation(run);
       const refuse = (reason: string): never => { throw new Error(`mission-review-required-or-stale: ${reason}`); };
