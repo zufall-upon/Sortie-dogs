@@ -226,17 +226,37 @@ test("existing formal request acceptance closes missing display bindings without
   assert.ok(projectWorkQuantity(state, true, true).n < 100, "explicit cancellation is never completion");
 });
 
-test("review findings and later mutation reduce the estimate without rescanning or recertifying checks", () => {
+test("review findings revise the estimate and later mutation reduces it without rescanning or recertifying checks", () => {
   const m = mission(), r = run(), state = planWorkQuantity(m, [work()], r);
   r.units.forEach(unit => unit.status = "succeeded"); syncWorkQuantity(state, m, r);
-  const n = projectWorkQuantity(state).n;
+  const n = projectWorkQuantity(state).n, before = state.revision;
   m.review = { runID: r.runID, risk: [], source: "one", task: null, verdict: "findings" };
   syncWorkQuantity(state, m, r);
-  assert.ok(projectWorkQuantity(state).n < n);
-  const revision = state.revision;
+  const found = projectWorkQuantity(state), revision = state.revision;
+  assert.equal(found.n, n); assert.equal(revision, before + 1); assert.ok(found.remaining_kinds.includes("review"));
   syncWorkQuantity(state, m, r); assert.equal(state.revision, revision);
   observeWorkQuantity(state, { kind: "change", paths: ["src/a.ts"], unit: "run-one/unit-1" });
   syncWorkQuantity(state, m, r); assert.ok(projectWorkQuantity(state).n < n);
+});
+
+test("a finding reopens the work its correction touches, not everything already finished", () => {
+  const first = work(["src/a.ts", "src/b.ts", "src/c.ts"], ["npm test"]), m = mission(), r = run([first]);
+  let state = planWorkQuantity(m, [first], r);
+  r.units.forEach(unit => unit.status = "succeeded"); syncWorkQuantity(state, m, r);
+  const finished = projectWorkQuantity(state).n;
+  m.review = { runID: r.runID, risk: [], source: "one", task: null, verdict: "findings" };
+  syncWorkQuantity(state, m, r);
+  // The correction is a new run that writes one of the three files and repeats the check.
+  const fix = { ...work(["src/a.ts"], ["npm test"]), title: "Correct a", objective: "Correct a" }, next = run([fix], "run-two");
+  m.runID = next.runID;
+  state = planWorkQuantity(m, [fix], next, state); syncWorkQuantity(state, m, next);
+  observeWorkQuantity(state, { kind: "change", paths: ["src/a.ts"], unit: "run-two/unit-1" });
+  const fractions = Object.fromEntries(state.items.filter(item => item.kind === "artifact").map(item => [item.label, item.fraction]));
+  assert.ok(fractions["src/a.ts"]! < 1);
+  assert.equal(fractions["src/b.ts"], 1); assert.equal(fractions["src/c.ts"], 1);
+  assert.ok(projectWorkQuantity(state).n < finished);
+  next.units.forEach(unit => unit.status = "succeeded"); syncWorkQuantity(state, m, next);
+  assert.equal(projectWorkQuantity(state).n, finished, "a finished correction returns to where the review started");
 });
 
 test("terminal operation failure can finish result collection but not formal acceptance", () => {

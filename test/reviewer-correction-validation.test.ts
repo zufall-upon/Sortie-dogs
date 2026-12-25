@@ -76,6 +76,37 @@ for (const resumed of [false, true]) for (const recipe of ["cwd", "replace", "ap
   } finally { await f.dispose(); }
 });
 
+test("a Reviewer corrects a candidate whose check is a quoted script path behind PowerShell's call operator", async () => {
+  const f = await fixture();
+  try {
+    const script = join(f.directory, "check.sh"), declared = `& "${script}"`;
+    await writeFile(script, "#!/bin/sh\nexec node check.mjs\n"); await chmod(script, 0o755);
+    await exec("git", ["add", "--", "check.sh"], { cwd: f.directory });
+    await exec("git", ["commit", "-m", "check script"], { cwd: f.directory });
+    await f.prompt("root", "Produce ready output, validate, commit and independently review.");
+    await f.tool("root", "start_mission", { requirements: ["Output must be ready, validated, committed and independently reviewed"] });
+    await f.tool("root", "plan_units", { executor: "self", units: [{ title: "Ready output", objective: "Produce ready output",
+      read: ["check.mjs", "check.sh"], write: ["result.txt"], validation: [declared] }] });
+    await f.edit("root", "wrong");
+    await f.shell("root", "git add -- result.txt && git commit -m candidate");
+    // The host runs the script itself; `& "path"` and `path` are one command.
+    await f.shell("root", script);
+    await f.tool("root", "finish_direct_unit");
+    const review = await f.tool("root", "review_mission", { risk_tags: ["public-logic"] });
+    const dispatch = await f.before("root", "subagent", f.task(review.task));
+    await f.prompt("author", dispatch.input.prompt);
+    assert.equal((await f.tool("author", "repair_review", { findings: "Medium: result must be ready." })).status, "correction-running");
+    assert.equal((await f.ledger()).state.validation_registrations!["unit-1"]!.command, script);
+    await f.edit("author", "ready");
+    await f.shell("author", "git add -- result.txt && git commit -m correction");
+    await f.shell("author", script);
+    assert.equal((await f.tool("author", "finish_direct_unit")).status, "correction-validated");
+    await f.finish(dispatch, "author", inlineReport());
+    assert.equal((await f.run()).units[0]!.status, "succeeded");
+    assert.equal((await f.missions.required("root")).review!.verdict, "self-rechecked");
+  } finally { await f.dispose(); }
+});
+
 for (const cold of [false, true]) for (const [disposition, changedRecipe] of [["succeeded", false], ["failed", false], ["cancelled", false], ["cancelled", true]] as const) test(`Reviewer finish replays its durable ${disposition} settlement after a projection failure${changedRecipe ? " without admitting a new recipe" : ""}: ${cold ? "cold" : "live"}`, async t => {
   const f = await fixture();
   try {

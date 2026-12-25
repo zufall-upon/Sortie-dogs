@@ -9477,7 +9477,10 @@ export const SortieDogsPlugin: OpenCodePlugin = async (input, options) => {
       sessionTaskIDs.set(child, taskID);
       activateSession(child);
     },
-    registerDirectValidation: async (root, actor, criterionID, command, registeredAt, requireLiveReservation = false) => {
+    registerDirectValidation: async (root, actor, criterionID, declared, registeredAt, requireLiveReservation = false) => {
+      // Ownership, criteria and evidence all compare the normalized command. A saved check may still be the
+      // declared text, such as PowerShell's `& "C:\path\check.ps1"`.
+      const command = normalizeCommand(declared);
       const direct = await input.runtimeBridge?.directMissionExecution?.(actor);
       let taskID = direct?.root === root ? direct.taskID : undefined;
       if (!direct && await input.runtimeBridge?.ownsReviewerCorrection?.(actor)) {
