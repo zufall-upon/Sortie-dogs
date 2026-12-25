@@ -939,7 +939,11 @@ export async function missionReviewSource(directory: string, run: OperatorState,
     truncatedEvidence, truncatedSource: [], uninspectedHistoricalFiles: [] };
   // The shared dependency environment is local tooling, never reviewed or pinned source.
   const external: string[] = [], local: string[] = [];
-  const temporary = await temporaryOutputs(directory, manifest, [...directories]);
+  // What any check accepted as part of its result stays reviewed, even when another unit only worked beside it.
+  // An accepted file or directory inside a shared one is its own entry and does not bring the rest back.
+  const accepted = bindings.flatMap(binding => binding.candidate_paths.map(path => resolve(binding.project_root ?? directory, path)));
+  const temporary = new Set([...await temporaryOutputs(directory, manifest, [...directories])].filter(path =>
+    !accepted.some(item => { const inside = relative(item, path); return inside !== ".." && !/^\.\.[\\/]/u.test(inside) && !isAbsolute(inside); })));
   for (const path of writes) {
     if (temporary.has(resolve(directory, path))) continue;
     const scoped = relative(directory, resolve(directory, path)).replaceAll("\\", "/");
@@ -1308,6 +1312,7 @@ export async function missionReviewSource(directory: string, run: OperatorState,
     `target contents not inspected or fingerprinted through these links. Link entries (first 20, clipped preview): ` +
     `${Buffer.from(JSON.stringify(outsideLinks.slice(0, 20))).subarray(0, 2_000).toString("utf8")}]` : "";
   return { fingerprint: `sha256:${hash.digest("hex")}`, candidateFingerprint: `sha256:${candidateHash.digest("hex")}`, excerpt: (bytes.length > 24_000 ? bytes.subarray(0, 24_000).toString("utf8") : excerpt) +
+    (temporary.size ? `\n[TEMPORARY WORKING DIRECTORIES: ${[...temporary].slice(0, 20).join(", ")}; not part of the accepted result, contents not shown or fingerprinted. If the result was built from source there, read that source directly.]` : "") +
     (truncatedSource.length ? `\n[EXCERPT TRUNCATED: ${truncatedSource.slice(0, 20).join(", ")}; Reviewer can read/search the relevant source directly]` : "") +
     (unreadableLocal.size ? `\n[UNINSPECTED LOCAL DIRECTORIES: ${[...unreadableLocal.keys()].slice(0, 20).join(", ")}; permission denied; contents not inspected or fingerprinted; select specific result files as review evidence]` : "") +
     (unreadable.length ? `\n[UNINSPECTED EXTERNAL DIRECTORIES: ${unreadable.slice(0, 20).join(", ")}; select specific result files as review evidence]` : "") + outsideNotice +

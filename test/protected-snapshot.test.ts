@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { currentSnapshotProtection, operationInputSnapshot, protectedSnapshot, refreshProtectedSnapshot, validatedSourceSnapshot, validationInputSnapshot } from "../dist/plugin/protected-snapshot.js";
 import { goalFingerprint } from "../dist/core/goal-bound.js";
+import { missionReviewSource } from "../dist/plugin/mission-review.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const exec = promisify(execFile);
@@ -254,6 +255,39 @@ test("working files in the system's temporary directory are not the accepted res
   await exec("git", ["init", "--quiet"], { cwd: work });
   const checkout = await validationPin(root, [], ["result.txt", `${work}/**`], ["node check.mjs"]);
   await writeFile(join(work, "source.ts"), "edited"); await changed(checkout);
+})));
+
+test("a review keeps a temporary directory that one check accepted as the result, and names one it leaves out", async t => fixture(async root => fixture(async system => {
+  const key = process.platform === "win32" ? "TEMP" : "TMPDIR", saved = process.env[key];
+  process.env[key] = system;
+  t.after(() => { if (saved === undefined) delete process.env[key]; else process.env[key] = saved; });
+  const stage = join(system, "stage"), source = join(stage, "engine.rs");
+  await mkdir(stage); await writeFile(source, "reviewed source"); await writeFile(join(root, "app.bin"), "deployed");
+  const built = await validationPin(root, [], [`${stage}/**`], ["node check.mjs"]);
+  const deployed = await validationPin(root, [], ["app.bin", `${stage}/**`], ["node check.mjs"]);
+  const run = { units: [] } as unknown as Parameters<typeof missionReviewSource>[1];
+  const review = async (...pins: typeof built[]) => missionReviewSource(root, run, [], undefined, { read: [], write: ["app.bin", `${stage}/**`],
+    validationBindings: pins.map(item => item.binding) } as unknown as Parameters<typeof missionReviewSource>[4]);
+
+  // Other work in a shared parent directory stays out while the stage and one exact file in it count.
+  const shared = async () => missionReviewSource(root, run, [], undefined, { read: [], write: ["app.bin", `${stage}/**`, `${system}/**`, join(system, "report.json")],
+    validationBindings: [built.binding, exact.binding] } as unknown as Parameters<typeof missionReviewSource>[4]);
+  await writeFile(join(system, "report.json"), "report");
+  const exact = await validationPin(root, [], ["app.bin", `${system}/**`, join(system, "report.json")], ["node check.mjs"]);
+  const before = (await shared()).candidateFingerprint;
+  await writeFile(join(system, "other-work.json"), "{}");
+  assert.equal((await shared()).candidateFingerprint, before);
+  await writeFile(join(system, "report.json"), "changed");
+  assert.notEqual((await shared()).candidateFingerprint, before);
+
+  const both = await review(built, deployed), one = await review(deployed);
+  assert.match(both.excerpt, /reviewed source/u);
+  assert.doesNotMatch(both.excerpt, /TEMPORARY WORKING DIRECTORIES/u);
+  assert.doesNotMatch(one.excerpt, /reviewed source/u);
+  assert.match(one.excerpt, /TEMPORARY WORKING DIRECTORIES: .*stage/u);
+  await writeFile(source, "edited after the review");
+  assert.notEqual((await review(built, deployed)).candidateFingerprint, both.candidateFingerprint);
+  assert.equal((await review(deployed)).candidateFingerprint, one.candidateFingerprint);
 })));
 
 test("new whole-project candidate proof ignores host bookkeeping but pins real and explicitly declared outputs", async () => fixture(async root => {
