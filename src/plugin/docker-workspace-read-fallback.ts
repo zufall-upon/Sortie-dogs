@@ -47,7 +47,7 @@ export function readDockerWorkspaceWithoutPython(containerID: string, cwd: strin
   return new Promise((resolve, reject) => {
     const child = spawn("docker", ["exec", "--workdir", cwd, containerID, "sh", "-c", READ,
       "sortie-read", root, raw, lexical, posix.dirname(lexical), posix.basename(lexical)],
-    { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, timeout: 30_000 });
     let failure: Error | undefined, stderr = Buffer.alloc(0), field = Buffer.alloc(0);
     const header: string[] = [], lines: [number, string][] = [];
     const hash = createHash("sha256");

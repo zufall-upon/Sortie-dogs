@@ -7,6 +7,7 @@ import test from "node:test";
 import { OperatorMissionRuntime } from "../dist/core/operator-mission.js";
 import { OperatorRuntime } from "../dist/core/operator-runtime.js";
 import { V010_RUNTIME_PROFILE } from "../dist/core/runtime-profile.js";
+import { READING } from "../dist/plugin/file-content.js";
 import { SortieDogsV010Plugin } from "../dist/plugin/profiled.js";
 
 const exec = promisify(execFile);
@@ -48,9 +49,11 @@ async function fixture(run: (f: any) => Promise<void>) {
       await writeFile(join(directory, `${file}.txt`), file);
       await hooks["tool.execute.before"]!(call, { args: { command } });
       const result = await exec("bash", ["-lc", command], { cwd: directory });
-      await hooks["tool.execute.after"]!(call, { output: result.stdout, metadata: { exit: 0, status: "completed" } });
+      const checked = { output: result.stdout, metadata: { exit: 0, status: "completed" } };
+      await hooks["tool.execute.after"]!(call, checked);
       agents[name].outcome = "succeeded";
       await hooks["tool.execute.after"]!({ tool: "task", sessionID: "root", callID: `${name}-call` }, { output: "Done.", metadata: { sessionId: name } });
+      return checked.output;
     };
     const deliver = async () => { await tool("review_mission", { risk_tags: [] }); return tool("complete_mission"); };
     await run(Object.assign(f, { directory, agents, tool, chat, work, finish, deliver, operators, missions, restart: async () => { hooks = await create(); } }));
@@ -199,4 +202,16 @@ test("a Worker that ended is found after its launch left the active conversation
   f.saved = { root: [{ info: { role: "assistant", sessionID: "root" }, parts: [{ type: "tool", tool: "task", callID: "first-call",
     state: { status: "completed", input: started.task, output: "Done.", time: { end: Date.now() } } }] }] };
   assert.equal((await f.tool("operator_status")).execution_summary.running_units.length, 0);
+}));
+
+test("a large scope and a slow comparison are told where they happen", async t => fixture(async f => {
+  const saved = { ...READING };
+  t.after(() => Object.assign(READING, saved));
+  READING.notableSize = 1; READING.notableTime = 0;
+  await f.chat("root", "Show the current data");
+  const started = await f.tool("start_mission", { requirements: FIRST, unit: unit("first") });
+  assert.match(started.file_reading, /check\.mjs/u);
+  await f.work(started.task, "first");
+  assert.match(await f.finish("first"), /^PASS\n\n+SORTIE_FILE_READING: /u);
+  assert.equal((await f.deliver()).status, "succeeded");
 }));

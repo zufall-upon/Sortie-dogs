@@ -810,6 +810,26 @@ test("native residual concrete Major requires independent Review; new findings r
   } finally { await f.dispose(); }
 });
 
+for (const corrected of [false, true]) test(`acceptance reads the result of a background Reviewer that ended${corrected ? " after correcting its findings" : ""}`, async () => {
+  const f = await fixture();
+  try {
+    // The host moves a Task to the background without being asked to.
+    const { dispatch } = await initial(f, { keepReviewOpen: true, validation: ["node check.mjs"] });
+    await f.after(dispatch, "Native Review Job running", { sessionID: "author", status: "running" });
+    await assert.rejects(f.tool("root", "complete_mission"), /the Reviewer has not finished/u, "a working Reviewer is still waited for");
+    if (corrected) {
+      await f.tool("author", "repair_review", { findings: "FINDINGS\nMedium: result must be corrected." });
+      await f.edit("author", "ready corrected"); await f.shell("author", "node check.mjs");
+      await f.shell("author", "git add -- result.txt"); await f.shell("author", "git commit -m correction");
+      assert.equal((await f.tool("author", "finish_direct_unit")).status, "correction-validated");
+    }
+    // The host wakes the Operator with the report; no tool of ours has seen the Reviewer end.
+    f.terminal("author", corrected ? inlineReport() : "PASS\nNo concrete defect.");
+    assert.equal((await f.tool("root", "complete_mission")).status, "succeeded");
+    assert.equal((await f.missions.required("root")).review!.verdict, corrected ? "self-rechecked" : "PASS");
+  } finally { await f.dispose(); }
+});
+
 test("concrete residual Major independent PASS can accept after current native self-recheck", async () => {
   const f = await fixture();
   try {

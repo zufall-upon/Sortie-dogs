@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { lstat, open, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, readlink, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { goalFingerprint, type GoalEvidence } from "../core/goal-bound.js";
@@ -8,6 +7,7 @@ import { normalizeManifestScope } from "../core/path.js";
 import { RUNTIME_PROFILES } from "../core/runtime-profile.js";
 import type { OperationManifest } from "../core/types.js";
 import { declaredArtifacts } from "./declared-artifacts.js";
+import { fileContent, fileIdentity, formatBytes, isRemembered, READING } from "./file-content.js";
 import { validationScratchPaths } from "./validation-scratch.js";
 import { captureDockerWorkspaceSnapshot } from "./docker-validation.js";
 import { execFile } from "node:child_process";
@@ -42,29 +42,6 @@ const environment = (manifest: OperationManifest) => ({
 const validationContractHash = (manifest: OperationManifest) => goalFingerprint({ read: manifest.read, validation: manifest.validation });
 const legacyValidationContractHash = (manifest: OperationManifest) => goalFingerprint({ task_id: manifest.task_id,
   read: manifest.read, validation: manifest.validation });
-const executableBytes = new Map<string, { signature: string; value: Promise<{ sha256: string; prefix: string }> }>();
-async function executableContent(path: string): Promise<{ sha256: string; prefix: string }> {
-  const metadata = await stat(path, { bigint: true });
-  const signature = [metadata.dev, metadata.ino, metadata.size, metadata.mtimeNs, metadata.ctimeNs, metadata.mode].join(":");
-  const saved = executableBytes.get(path);
-  if (saved?.signature === signature) return saved.value;
-  // Observe current file identity on every comparison, but do not reread an unchanged
-  // large interpreter for each source/candidate/progress projection in the same host.
-  const value = (async () => {
-    const hash = createHash("sha256");
-    for await (const bytes of createReadStream(path)) hash.update(bytes);
-    const handle = await open(path, "r"), prefix = Buffer.alloc(512);
-    try { await handle.read(prefix, 0, prefix.length, 0); } finally { await handle.close(); }
-    return { sha256: `sha256:${hash.digest("hex")}`, prefix: prefix.toString("utf8") };
-  })();
-  executableBytes.set(path, { signature, value });
-  if (executableBytes.size > 128) executableBytes.delete(executableBytes.keys().next().value!);
-  try { return await value; } catch (error) {
-    if (executableBytes.get(path)?.value === value) executableBytes.delete(path);
-    throw error;
-  }
-}
-
 /** Tokenize literal command heads without invoking a shell or evaluating command substitutions. */
 function executableSegments(command: string): string[][] {
   const result: string[][] = [], words: string[] = [];
@@ -117,10 +94,10 @@ async function validationToolchain(directory: string, commands: readonly string[
       if (path) break;
     }
     if (!path) { executables.push({ name, path: null, realpath: null, sha256: null }); return; }
-    const target = await realpath(path), info = await stat(target), content = await executableContent(target);
-    executables.push({ name, path, realpath: target, sha256: content.sha256, mode: info.mode,
+    const target = await realpath(path), info = await stat(target), content = await fileContent(target, 512);
+    executables.push({ name, path, realpath: target, sha256: `sha256:${content.hash}`, mode: info.mode,
       ...(target === host ? { runtime: process.version } : {}) });
-    const shebang = /^#!([^\r\n\0]+)/u.exec(content.prefix);
+    const shebang = /^#!([^\r\n\0]+)/u.exec(content.preview.toString("utf8"));
     if (shebang) await scan(shebang[1]!, cwd, env, depth + 1);
   };
   const builtins = new Set(["cd", "pushd", "popd", "set-location", "echo", "printf", "test", "[", "true", "false", ":", "exit", "export", "set", "unset"]);
@@ -226,6 +203,33 @@ export async function temporaryOutputs(projectRoot: string, manifest: Pick<Opera
     if (!repository) found.add(path);
   }
   return manifest.write.every(entry => found.has(actual(entry))) ? new Set() : found;
+}
+
+/** Tell a planner, before the first check waits for it, that the declared scopes hold a lot to read. Sizes only, and only as
+ * long as that is quick; the plan stands either way. */
+export async function scopeReading(projectRoot: string, manifest: Pick<OperationManifest, "read" | "write" | "validation">, limit = 1_500): Promise<string | undefined> {
+  const deadline = Date.now() + limit, temporary = await temporaryOutputs(projectRoot, manifest);
+  const scratch = validationScratchPaths(projectRoot, manifest.validation, process.env, projectRoot);
+  const roots = [...new Set([...manifest.read, ...manifest.write].map(entry => resolve(projectRoot, normalizeManifestScope(entry).path)))].filter(path => !temporary.has(path));
+  const seen = new Set<string>(), parts = new Map<string, number>();
+  let bytes = 0, files = 0, complete = true;
+  const visit = async (path: string, part: string): Promise<void> => {
+    if (seen.has(path)) return;
+    seen.add(path);
+    if (Date.now() > deadline) { complete = false; return; }
+    if (scratch.some(root => !outside(root, path)) || !outside(projectRoot, path) && isRuntimeControlPath(relative(projectRoot, path))) return;
+    const info = await lstat(path).catch(() => undefined);
+    if (info?.isDirectory()) {
+      for (const child of await readdir(path).catch(() => [])) await visit(join(path, child), roots.includes(path) ? join(path, child) : part);
+    } else if (info?.isFile() && !(info.size >= READING.rememberFrom && isRemembered(path, (await fileIdentity(path)).signature))) {
+      bytes += info.size; files++; parts.set(part, (parts.get(part) ?? 0) + info.size);
+    }
+  };
+  for (const root of roots) await visit(root, root);
+  if (bytes < READING.notableSize) return undefined;
+  const [largest, size] = [...parts].sort((left, right) => right[1] - left[1])[0]!;
+  return `read/write covers ${complete ? "" : "at least "}${formatBytes(bytes)} in ${files} files, of which ${formatBytes(size)} is ${largest.replaceAll("\\", "/")}. ` +
+    "The first check reads all of it before it starts; later ones read only what changed. If this work leaves most of it alone, naming only the files it uses or changes avoids the wait. The plan is valid as it is.";
 }
 
 async function snapshotProtection(projectRoot: string, manifest: Pick<OperationManifest, "read" | "write">,
@@ -368,7 +372,7 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
       const targetMetadata = await stat(target);
       if (relativeTarget === ".." || relativeTarget.startsWith("../") || isAbsolute(relativeTarget)) {
         entries.push([scoped, `symlink:${link}`, targetMetadata.isFile()
-          ? createHash("sha256").update(await readFile(target)).digest("hex") : `target-outside-project:${target}`]);
+          ? (await fileContent(target)).hash : `target-outside-project:${target}`]);
         // A scope that names this link declares what is behind it as input, like the same directory declared directly.
         if (targetMetadata.isDirectory() && declared.has(resolve(absolute))) {
           const artifacts = await declaredArtifacts([target], 0, { reportOutsideLinks: true }).catch(() => undefined);
@@ -392,7 +396,7 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
         return true;
       }
       if (!targetMetadata.isFile()) { entries.push([scoped, `symlink:${link}`, "target-special"]); return true; }
-      entries.push([scoped, `symlink:${link}`, createHash("sha256").update(await readFile(target)).digest("hex")]);
+      entries.push([scoped, `symlink:${link}`, (await fileContent(target)).hash]);
       return true;
     }
     if (metadata.isDirectory()) {
@@ -407,7 +411,7 @@ async function protectedScopeDigest(projectRoot: string, paths: readonly string[
     }
     // Sockets, pipes and devices have no stable bytes. Record their presence only.
     if (!metadata.isFile()) { entries.push([scoped, "special"]); return true; }
-    entries.push([scoped, "file", createHash("sha256").update(await readFile(physical)).digest("hex")]);
+    entries.push([scoped, "file", (await fileContent(physical)).hash]);
     return true;
   };
   for (const path of [...new Set(paths)].sort()) {
