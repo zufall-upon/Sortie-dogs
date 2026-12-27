@@ -134,7 +134,7 @@ export class OpenCodeTerminalRescueHost implements TerminalRescueHost {
           await lifecycle.acceptCommit(worktreeID, worktree.path, contract.candidate_id, this.artifact.commit_sha, worktree.branch);
           this.candidateRef = `refs/sortie-dogs/rescue-candidates/${attempt.attempt_id}`;
           await new Promise<void>((resolve, reject) => execFile("git", ["update-ref", this.candidateRef!, this.artifact!.commit_sha, "0".repeat(this.artifact!.commit_sha.length)],
-            { cwd: projectRoot, timeout: 30000 }, (error) => error === null ? resolve() : reject(error)));
+            { cwd: projectRoot, windowsHide: true, timeout: 30000 }, (error) => error === null ? resolve() : reject(error)));
           const receipts = join(projectRoot, ".sortie-dogs", "rescue-artifacts");
           await mkdir(receipts, { recursive: true });
           await writeFile(join(receipts, `${attempt.attempt_id}.json`), JSON.stringify({ artifact: this.artifact, candidate_ref: this.candidateRef }), { flag: "wx" });

@@ -175,7 +175,7 @@ export async function captureDockerWorkspaceSnapshot(containerID: string, cwd: s
   if (!CONTAINER_ID.test(containerID) || !posix.isAbsolute(cwd) || posix.normalize(cwd) !== cwd || cwd.includes("\0")) return undefined;
   try {
     const result = await exec("docker", ["exec", "--workdir", cwd, containerID, "sh", "-lc", SNAPSHOT_COMMAND], {
-      encoding: "buffer", timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+      encoding: "buffer", windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
     });
     const output = result.stdout as Buffer;
     let offset = 0;
@@ -275,7 +275,7 @@ export async function readDockerWorkspaceFile(containerID: string, cwd: string, 
   let result: Record<string, unknown>;
   try {
     const { stdout } = await exec("docker", ["exec", "--workdir", cwd, containerID, "python3", "-I", "-S", "-c", READ_WORKSPACE,
-      before.repository_root, path, String(offset), String(limit)], { encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+      before.repository_root, path, String(offset), String(limit)], { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
     result = JSON.parse(stdout);
   } catch (error) {
     // A failed observation is not a reason to switch recipes. Use the existing
@@ -284,7 +284,7 @@ export async function readDockerWorkspaceFile(containerID: string, cwd: string, 
     try {
       const probe = await exec("docker", ["exec", "--workdir", cwd, containerID, "sh", "-c",
         "if command -v python3 >/dev/null 2>&1; then printf 'SORTIE_PYTHON_PRESENT'; else printf 'SORTIE_PYTHON_ABSENT'; fi"],
-      { encoding: "utf8", timeout: 30_000, maxBuffer: 1024 });
+      { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 1024 });
       absent = probe.stdout === "SORTIE_PYTHON_ABSENT";
     } catch { /* Preserve the original read failure when capability is unknown. */ }
     if (!absent) throw error;

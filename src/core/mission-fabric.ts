@@ -44,7 +44,7 @@ function environment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     GIT_TERMINAL_PROMPT: "0", ...extra };
 }
 async function git(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
-  return (await execute("git", args, { cwd: root, env: environment(env), timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
+  return (await execute("git", args, { cwd: root, env: environment(env), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
 }
 function scope(path: string): string {
   const value = normalizeManifestScope(path).path;

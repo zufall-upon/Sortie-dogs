@@ -62,8 +62,8 @@ function acceptanceContract(manifest: OperationManifest): GoalAcceptanceContract
 
 async function projectSnapshot(projectRoot: string, profile: RuntimeProfile): Promise<Map<string, string>> {
   const listed = await Promise.all([
-    exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: projectRoot, maxBuffer: 64 * 1024 * 1024 }),
-    exec("git", ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"], { cwd: projectRoot, maxBuffer: 64 * 1024 * 1024 }),
+    exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: projectRoot, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }),
+    exec("git", ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"], { cwd: projectRoot, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }),
   ]);
   const paths = [...new Set(listed.flatMap(result => result.stdout.split("\0").filter(Boolean)))]
     .filter(path => path !== profile.stateDirectory && !path.startsWith(`${profile.stateDirectory}/`));

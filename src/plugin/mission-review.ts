@@ -20,7 +20,9 @@ import { currentSnapshotProtection, isRuntimeControlPath, refreshProtectedSnapsh
 import type { DirectHandoffValidationCheck, ReviewerCorrectionCheck } from "./runtime-bridge.js";
 import { hasNestedGitAlternates, isLocallyControlledNestedGitdir, isWritableNestedGitdir, pinnedGitArguments, sanitizedNestedGitError, trustedNestedGitdir, trustedSubmoduleGitdir } from "./git-submodule-safety.js";
 
-const exec = promisify(execFile);
+const execute = promisify(execFile);
+const runGit = (args: string[], options: { cwd: string; env?: NodeJS.ProcessEnv; maxBuffer?: number }) =>
+  execute("git", args, { ...options, windowsHide: true });
 const notRepository = (error: unknown) => /fatal: not a git repository \(or (?:any of the parent directories|any parent up to mount point [^\r\n)]+)\)(?:: \.git)?/u
   .test(String((error as { stderr?: string }).stderr ?? ""));
 const gitReadEnvironment = (): NodeJS.ProcessEnv => ({ ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" });
@@ -65,7 +67,7 @@ async function withFilterlessGit<T>(directory: string, action: (git: FilterlessG
   const sanitize = isLocallyControlledNestedGitdir(directory, gitdir) || await isWritableNestedGitdir(projectRoot, gitdir);
   const original = async (args: string[]) => {
     try {
-      return (await exec("git", [...pinnedGitArguments(directory, gitdir), "-c", "core.fsmonitor=false", ...args],
+      return (await runGit([...pinnedGitArguments(directory, gitdir), "-c", "core.fsmonitor=false", ...args],
         { cwd: directory, env: readEnv, maxBuffer: 8 * 1024 * 1024 })).stdout;
     } catch (error) { throw sanitize ? sanitizedNestedGitError(error) : error; }
   };
@@ -125,10 +127,10 @@ async function withFilterlessGit<T>(directory: string, action: (git: FilterlessG
   try {
     const initEnv: NodeJS.ProcessEnv = { ...readEnv, GIT_DEFAULT_HASH: objectFormat === "sha256" ? "sha256" : "sha1" };
     for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete initEnv[key];
-    await exec("git", ["init", "--quiet", "--bare", "--template=", ...(objectFormat === "sha256" ? ["--object-format=sha256"] : []), privateGit],
+    await runGit(["init", "--quiet", "--bare", "--template=", ...(objectFormat === "sha256" ? ["--object-format=sha256"] : []), privateGit],
       { cwd: directory, env: initEnv });
     // Load repository and worktree settings while keeping the real index out of the comparison.
-    const include = async (file: string) => { await exec("git", ["config", "--file", join(privateGit, "config"), "--add", "include.path", file],
+    const include = async (file: string) => { await runGit(["config", "--file", join(privateGit, "config"), "--add", "include.path", file],
       { cwd: directory, env: initEnv }); };
     await include(config);
     const worktreeEnabled = await original(["config", "--bool", "--get", "extensions.worktreeConfig"]).then(value => line(value) === "true", error => {
@@ -169,7 +171,7 @@ async function withFilterlessGit<T>(directory: string, action: (git: FilterlessG
       // Do not render arbitrary included diff-prefix values into Review output.
       const prefixes = sanitize ? ["-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/"] : [];
       try {
-        return (await exec("git", ["--no-optional-locks", `--git-dir=${privateGit}`, `--work-tree=${root}`,
+        return (await runGit(["--no-optional-locks", `--git-dir=${privateGit}`, `--work-tree=${root}`,
           ...effective, ...submodules, ...prefixes, "-c", "core.bare=false", "-c", "core.fsmonitor=false", ...args],
           { cwd: directory, env, maxBuffer: 8 * 1024 * 1024 })).stdout;
       } catch (error) { throw sanitize ? sanitizedNestedGitError(error) : error; }
@@ -690,7 +692,7 @@ function visibleLineCount(lines: readonly string[], allowance: number): number {
 
 export async function missionReviewBaseline(directory: string): Promise<string | undefined> {
   try {
-    const { stdout } = await exec("git", ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: directory, env: gitReadEnvironment() });
+    const { stdout } = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], { cwd: directory, env: gitReadEnvironment() });
     const oid = stdout.trim();
     return /^[a-f0-9]{40,64}$/u.test(oid) ? oid : undefined;
   } catch { return undefined; } // A mission can start before Git is initialized.
@@ -992,7 +994,7 @@ export async function missionReviewSource(directory: string, run: OperatorState,
   const gitScopes = [...rootLocal, ...(toolInput ? [] : [`:(exclude)${TOOL_ENVIRONMENT}`])];
   // Review inventories can enter Worker-writable repositories. Do not execute their
   // configured fsmonitor hooks while gathering review source outside native permissions.
-  const git = async (args: string[]) => (await exec("git", ["-c", "core.fsmonitor=false", ...args], { cwd: directory, maxBuffer: 8 * 1024 * 1024 })).stdout;
+  const git = async (args: string[]) => (await runGit(["-c", "core.fsmonitor=false", ...args], { cwd: directory, maxBuffer: 8 * 1024 * 1024 })).stdout;
   let names = "", ignored = "", repository = true, scopedDiff = "";
   const directoryChildren = async (absolute: string, path: string) => {
     if (unreadableLocal.has(path)) return undefined;
@@ -1025,7 +1027,7 @@ export async function missionReviewSource(directory: string, run: OperatorState,
           throw error;
         });
         if (!head?.isFile()) continue;
-        const probe = await exec("git", ["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-git-dir", "--is-inside-work-tree"],
+        const probe = await runGit(["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-git-dir", "--is-inside-work-tree"],
           { cwd: absolute, maxBuffer: 8 * 1024 * 1024 }).catch(() => undefined);
         if (probe?.stdout.replaceAll("\r", "").trim() === "true\nfalse") internalGit.add(path);
       }
@@ -1054,7 +1056,7 @@ export async function missionReviewSource(directory: string, run: OperatorState,
     const sanitize = isLocallyControlledNestedGitdir(absolute, gitdir) || await isWritableNestedGitdir(directory, gitdir);
     const scopedGit = async (args: string[]) => {
       try {
-        return (await exec("git", [...pinnedGitArguments(absolute, gitdir), "-c", "core.fsmonitor=false", ...args],
+        return (await runGit([...pinnedGitArguments(absolute, gitdir), "-c", "core.fsmonitor=false", ...args],
           { cwd: absolute, maxBuffer: 8 * 1024 * 1024 })).stdout;
       } catch (error) { throw sanitize ? sanitizedNestedGitError(error) : error; }
     };
@@ -1119,7 +1121,7 @@ export async function missionReviewSource(directory: string, run: OperatorState,
             throw failure;
           });
           if (!marker) {
-            const probe = await exec("git", ["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-git-dir", "--is-inside-work-tree"],
+            const probe = await runGit(["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-git-dir", "--is-inside-work-tree"],
               { cwd: absolute, maxBuffer: 8 * 1024 * 1024 }).catch(() => undefined);
             gitInternal = probe?.stdout.replaceAll("\r", "").trim() === "true\nfalse";
           }
